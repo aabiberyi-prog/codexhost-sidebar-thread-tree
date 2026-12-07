@@ -1195,6 +1195,36 @@
     if (present && !has) api.dom.mark(target, name);
     else if (!present && has) api.dom.unmark(target, name);
   }
+  function createSidebarThreadTreeInert(apiId) {
+    const hiddenSelector = [
+      `[${markAttribute(apiId, "hidden")}]`,
+      `[${markAttribute(apiId, "anchor")}] > :not(.${SIDEBAR_TREE_VIRTUAL_CLASS})`
+    ].join(", ");
+    const owned = /* @__PURE__ */ new Set();
+    return {
+      sync(scopes) {
+        const hidden = /* @__PURE__ */ new Set();
+        for (const scope of scopes)
+          for (const element of scope.querySelectorAll(hiddenSelector)) hidden.add(element);
+        for (const element of owned) {
+          if (hidden.has(element)) continue;
+          owned.delete(element);
+          element.removeAttribute("inert");
+        }
+        for (const element of hidden) {
+          if (!owned.has(element)) {
+            if (element.hasAttribute("inert")) continue;
+            owned.add(element);
+          }
+          if (!element.hasAttribute("inert")) element.setAttribute("inert", "");
+        }
+      },
+      release() {
+        for (const element of owned) element.removeAttribute("inert");
+        owned.clear();
+      }
+    };
+  }
   function canRenderSidebarThreadTree(row) {
     return nativeParts(row) !== null;
   }
@@ -2277,7 +2307,18 @@
       }
     })();
     let disposed = false;
+    const inert = createSidebarThreadTreeInert(api.id);
     let observedRows = [];
+    const syncInert = () => {
+      if (disposed || api.signal.aborted) return;
+      const scopes = new Set(root.querySelectorAll(SIDEBAR_SELECTOR));
+      for (const row of observedRows) {
+        if (!row.isConnected()) continue;
+        const list = row.element.closest('[role="listitem"]')?.parentElement;
+        if (list && !list.closest(SIDEBAR_SELECTOR)) scopes.add(list);
+      }
+      inert.sync(scopes);
+    };
     let snapshot;
     const externalLinks = /* @__PURE__ */ new Map();
     let handoffs = EMPTY_MERGED_HANDOFFS;
@@ -2718,6 +2759,7 @@
         setSidebarThreadTreeRowHidden(api, previous, false);
       }
       lastTouchedRows = touched;
+      syncInert();
       syncObserverScope();
     };
     const scheduleApply = () => {
@@ -2777,7 +2819,9 @@
         if (mutations.some((m) => isSidebarMutationRelevant(m, false))) scheduleApply();
         return;
       }
-      if (mutations.some((m) => isSidebarMutationRelevant(m, true))) scheduleApply();
+      if (!mutations.some((m) => isSidebarMutationRelevant(m, true))) return;
+      syncInert();
+      scheduleApply();
     }) : null;
     const composerAttrObserver = ObserverCtor ? new ObserverCtor(() => {
       if (disposed || api.signal.aborted) return;
@@ -2861,6 +2905,7 @@
           subtree: true
         });
       }
+      syncInert();
     };
     const syncObserverScope = () => {
       if (disposed || api.signal.aborted || !sidebarObserver) return;
@@ -2947,6 +2992,7 @@
       stopSettingsWatch();
       stopThreadLinksWatch();
       disconnectObservers();
+      inert.release();
       clearSidebarThreadTree(api, root);
       lastTouchedRows.clear();
     };
@@ -2957,6 +3003,9 @@
       stopThreadLinksWatch();
       disconnectObservers();
       cancelSidebarThreadTreeMotion();
+    });
+    api.track(() => {
+      inert.release();
     });
     mountSidebarThreadTreePathColors(api, root);
     watchSettings();

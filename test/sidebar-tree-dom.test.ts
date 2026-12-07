@@ -171,10 +171,29 @@ function createHarness(
   };
   cleanups.push(dispose);
 
+  /**
+   * Stops the extension as the host does when it aborts it: the cleanup `activate` returned does
+   * not run, only the tracked teardowns, then the host reclaims mounted DOM and marks.
+   */
+  const abortFromHost = () => {
+    abort.abort();
+    for (const fn of teardowns) fn();
+    teardowns.clear();
+    for (const node of mounted) node.remove();
+    mounted.clear();
+    for (const [el, attrs] of marks) {
+      for (const attr of attrs) el.removeAttribute(attr);
+    }
+    marks.clear();
+  };
+
   return {
     api,
     openThread,
     dispose,
+    abortFromHost,
+    /** Runs only the cleanup `activate` returned. */
+    stopActivate,
     unreadSubscriptions,
     /** Reports Desktop's unread state to the latest subscription; Threads left out are unknown. */
     pushUnread(values: Record<string, boolean | null>, subscription = unreadSubscriptions.at(-1)) {
@@ -5690,4 +5709,295 @@ describe("what codexhost 0.35.0 counts and presses when it pages a project again
       expect(showMoreButtons(list)).toEqual([showMore]);
     });
   }
+});
+
+describe("keeping Desktop from scrolling to a hidden row", () => {
+  function twoLevelTree(harness: ReturnType<typeof createHarness>) {
+    harness.setTree({
+      revision: 1,
+      truncated: false,
+      parents: { "child-a": "parent", "child-b": "parent" },
+      nodes: {
+        parent: makeNode(CODEX, "idle", "Parent"),
+        "child-a": makeNode(PI, "idle", "Child A"),
+        "child-b": makeNode(PI, "idle", "Child B"),
+      },
+    });
+  }
+
+  function flatTree(harness: ReturnType<typeof createHarness>) {
+    harness.setTree({
+      revision: 2,
+      truncated: false,
+      parents: {},
+      nodes: {
+        parent: makeNode(CODEX, "idle", "Parent"),
+        "child-a": makeNode(PI, "idle", "Child A"),
+        "child-b": makeNode(PI, "idle", "Child B"),
+      },
+    });
+  }
+
+  it("makes a hidden native listitem inert, and lifts it when the row shows again or on dispose", () => {
+    const harness = createHarness();
+    const list = document.createElement("div");
+    document.body.append(list);
+    const parent = makeListRow(list, "parent", "Parent");
+    const childA = makeListRow(list, "child-a", "Child A");
+    const childB = makeListRow(list, "child-b", "Child B");
+    harness.setRows([parent.row, childA.row, childB.row]);
+
+    twoLevelTree(harness);
+    expect(childA.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+    expect(childA.item.hasAttribute("inert")).toBe(true);
+    expect(childB.item.hasAttribute("inert")).toBe(true);
+    expect(parent.item.hasAttribute("inert")).toBe(false);
+
+    flatTree(harness);
+    expect(childA.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+    expect(childA.item.hasAttribute("inert")).toBe(false);
+    expect(childB.item.hasAttribute("inert")).toBe(false);
+
+    twoLevelTree(harness);
+    expect(childA.item.hasAttribute("inert")).toBe(true);
+    harness.dispose();
+    expect(childA.item.hasAttribute("inert")).toBe(false);
+    expect(childB.item.hasAttribute("inert")).toBe(false);
+  });
+
+  it("makes the native content under an anchor inert, but not the tree drawn there", () => {
+    const harness = createHarness();
+    const list = document.createElement("div");
+    document.body.append(list);
+    const child = makeListRow(list, "child-a", "Child A");
+    const parent = makeListRow(list, "parent", "Parent");
+    harness.setRows([child.row, parent.row]);
+    harness.setTree({
+      revision: 1,
+      truncated: false,
+      parents: { "child-a": "parent" },
+      nodes: {
+        parent: makeNode(CODEX, "idle", "Parent"),
+        "child-a": makeNode(PI, "idle", "Child A"),
+      },
+    });
+
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-anchor")).toBe(true);
+    expect(child.item.hasAttribute("inert")).toBe(false);
+    expect(child.row.element.hasAttribute("inert")).toBe(true);
+    const virtual = must(
+      child.item.querySelector<HTMLElement>(`[${SIDEBAR_TREE_VIRTUAL_ATTRIBUTE}="parent"]`),
+      "tree drawn in place of the row",
+    );
+    expect(virtual.closest("[inert]")).toBeNull();
+    expect(parent.item.hasAttribute("inert")).toBe(true);
+
+    harness.setTree({
+      revision: 2,
+      truncated: false,
+      parents: {},
+      nodes: {
+        parent: makeNode(CODEX, "idle", "Parent"),
+        "child-a": makeNode(PI, "idle", "Child A"),
+      },
+    });
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-anchor")).toBe(false);
+    expect(child.row.element.hasAttribute("inert")).toBe(false);
+    expect(parent.item.hasAttribute("inert")).toBe(false);
+  });
+
+  it("leaves an element Desktop made inert as it was", () => {
+    const harness = createHarness();
+    const list = document.createElement("div");
+    document.body.append(list);
+    const parent = makeListRow(list, "parent", "Parent");
+    const childA = makeListRow(list, "child-a", "Child A");
+    const childB = makeListRow(list, "child-b", "Child B");
+    childA.item.setAttribute("inert", "");
+    harness.setRows([parent.row, childA.row, childB.row]);
+
+    twoLevelTree(harness);
+    flatTree(harness);
+    expect(childA.item.hasAttribute("inert")).toBe(true);
+    twoLevelTree(harness);
+    harness.dispose();
+    expect(childA.item.hasAttribute("inert")).toBe(true);
+    expect(childB.item.hasAttribute("inert")).toBe(false);
+  });
+
+  it("lifts inert in the cleanup activate returns", () => {
+    const harness = createHarness();
+    const list = document.createElement("div");
+    document.body.append(list);
+    const parent = makeListRow(list, "parent", "Parent");
+    const childA = makeListRow(list, "child-a", "Child A");
+    const childB = makeListRow(list, "child-b", "Child B");
+    harness.setRows([parent.row, childA.row, childB.row]);
+
+    twoLevelTree(harness);
+    expect(childA.item.hasAttribute("inert")).toBe(true);
+    harness.stopActivate();
+    expect(childA.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+    expect(childA.item.hasAttribute("inert")).toBe(false);
+    expect(childB.item.hasAttribute("inert")).toBe(false);
+  });
+
+  it("lifts inert when the host aborts the extension without its cleanup", () => {
+    const harness = createHarness();
+    const list = document.createElement("div");
+    document.body.append(list);
+    const parent = makeListRow(list, "parent", "Parent");
+    const childA = makeListRow(list, "child-a", "Child A");
+    const childB = makeListRow(list, "child-b", "Child B");
+    harness.setRows([parent.row, childA.row, childB.row]);
+
+    twoLevelTree(harness);
+    expect(childA.item.hasAttribute("inert")).toBe(true);
+    harness.abortFromHost();
+    // The host took its marks back, so the row shows again; it must be usable too.
+    expect(childA.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+    expect(childA.item.closest("[inert]")).toBeNull();
+    expect(childB.item.closest("[inert]")).toBeNull();
+  });
+
+  it("lifts inert from a hidden listitem Desktop removed, on the next pass", () => {
+    const harness = createHarness();
+    const list = document.createElement("div");
+    document.body.append(list);
+    const parent = makeListRow(list, "parent", "Parent");
+    const childA = makeListRow(list, "child-a", "Child A");
+    harness.setRows([parent.row, childA.row]);
+    twoLevelTree(harness);
+    expect(childA.item.hasAttribute("inert")).toBe(true);
+
+    // Desktop drops the listitem; the detached one must not stay inert if it ever returns.
+    childA.item.remove();
+    harness.setRows([parent.row]);
+    expect(childA.item.hasAttribute("inert")).toBe(false);
+  });
+
+  it("lifts inert from native content Desktop moves out of an anchor", () => {
+    const harness = createHarness();
+    const list = document.createElement("div");
+    document.body.append(list);
+    const child = makeListRow(list, "child-a", "Child A");
+    const parent = makeListRow(list, "parent", "Parent");
+    harness.setRows([child.row, parent.row]);
+    harness.setTree({
+      revision: 1,
+      truncated: false,
+      parents: { "child-a": "parent" },
+      nodes: {
+        parent: makeNode(CODEX, "idle", "Parent"),
+        "child-a": makeNode(PI, "idle", "Child A"),
+      },
+    });
+    expect(child.row.element.hasAttribute("inert")).toBe(true);
+
+    // Desktop moves the row into a listitem of its own, and it stops being a delegated Thread.
+    const plain = document.createElement("div");
+    plain.setAttribute("role", "listitem");
+    list.append(plain);
+    plain.append(child.row.element);
+    harness.setTree({
+      revision: 2,
+      truncated: false,
+      parents: {},
+      nodes: {
+        parent: makeNode(CODEX, "idle", "Parent"),
+        "child-a": makeNode(PI, "idle", "Child A"),
+      },
+    });
+    expect(child.row.element.closest("[data-cx-sidebar-thread-tree-hidden]")).toBeNull();
+    expect(child.row.element.closest("[inert]")).toBeNull();
+  });
+
+  it("makes native content Desktop puts under an anchor inert as soon as the sidebar changes", async () => {
+    const harness = createHarness();
+    const scroll = document.createElement("div");
+    scroll.setAttribute("data-app-action-sidebar-scroll", "");
+    const list = document.createElement("div");
+    scroll.append(list);
+    document.body.append(scroll);
+    const child = makeListRow(list, "child-a", "Child A");
+    const parent = makeListRow(list, "parent", "Parent");
+    harness.setRows([child.row, parent.row]);
+    harness.setTree({
+      revision: 1,
+      truncated: false,
+      parents: { "child-a": "parent" },
+      nodes: {
+        parent: makeNode(CODEX, "idle", "Parent"),
+        "child-a": makeNode(PI, "idle", "Child A"),
+      },
+    });
+    await settle();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-anchor")).toBe(true);
+
+    // Desktop re-renders the row in place; `desktop.css` hides the new element at once.
+    const replacement = child.row.element.cloneNode(true) as HTMLElement;
+    replacement.removeAttribute("inert");
+    child.row.element.replaceWith(replacement);
+    await Promise.resolve();
+    expect(replacement.hasAttribute("inert")).toBe(true);
+    expect(child.row.element.hasAttribute("inert")).toBe(false);
+    harness.stopActivate();
+    expect(replacement.hasAttribute("inert")).toBe(false);
+  });
+
+  it("makes rows hidden in a second sidebar inert too", () => {
+    const harness = createHarness();
+    const first = document.createElement("div");
+    first.setAttribute("data-app-action-sidebar-scroll", "");
+    const second = document.createElement("div");
+    second.setAttribute("data-app-action-sidebar-scroll", "");
+    const list = document.createElement("div");
+    second.append(list);
+    document.body.append(first, second);
+    const parent = makeListRow(list, "parent", "Parent");
+    const childA = makeListRow(list, "child-a", "Child A");
+    const childB = makeListRow(list, "child-b", "Child B");
+    harness.setRows([parent.row, childA.row, childB.row]);
+    twoLevelTree(harness);
+    expect(childA.item.hasAttribute("inert")).toBe(true);
+    expect(childB.item.hasAttribute("inert")).toBe(true);
+  });
+
+  it("lifts inert from native content under an anchor when the host aborts the extension", () => {
+    const harness = createHarness();
+    const list = document.createElement("div");
+    document.body.append(list);
+    const child = makeListRow(list, "child-a", "Child A");
+    const parent = makeListRow(list, "parent", "Parent");
+    harness.setRows([child.row, parent.row]);
+    harness.setTree({
+      revision: 1,
+      truncated: false,
+      parents: { "child-a": "parent" },
+      nodes: {
+        parent: makeNode(CODEX, "idle", "Parent"),
+        "child-a": makeNode(PI, "idle", "Child A"),
+      },
+    });
+    expect(child.row.element.hasAttribute("inert")).toBe(true);
+    harness.abortFromHost();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-anchor")).toBe(false);
+    expect(child.row.element.closest("[inert]")).toBeNull();
+    expect(parent.item.closest("[inert]")).toBeNull();
+  });
+
+  it("makes a still hidden row inert again on the next pass when something lifted it", () => {
+    const harness = createHarness();
+    const list = document.createElement("div");
+    document.body.append(list);
+    const parent = makeListRow(list, "parent", "Parent");
+    const childA = makeListRow(list, "child-a", "Child A");
+    harness.setRows([parent.row, childA.row]);
+    twoLevelTree(harness);
+    childA.item.removeAttribute("inert");
+    harness.setRows([parent.row, childA.row]);
+    expect(childA.item.hasAttribute("inert")).toBe(true);
+    harness.dispose();
+    expect(childA.item.hasAttribute("inert")).toBe(false);
+  });
 });

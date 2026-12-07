@@ -27,6 +27,7 @@ import {
   canRenderSidebarThreadTree,
   clearSidebarThreadTree,
   clearSidebarThreadTreeRow,
+  createSidebarThreadTreeInert,
   measureSidebarThreadTreeRows,
   mountSidebarThreadTreePathColors,
   renderSidebarThreadTreeRoot,
@@ -260,7 +261,19 @@ export function activate(
         })();
 
   let disposed = false;
+  const inert = createSidebarThreadTreeInert(api.id);
   let observedRows: readonly DesktopSidebarRow[] = [];
+  /** Every sidebar, and every list of a reported row outside one: wherever rows are hidden. */
+  const syncInert = (): void => {
+    if (disposed || api.signal.aborted) return;
+    const scopes = new Set<ParentNode>(root.querySelectorAll(SIDEBAR_SELECTOR));
+    for (const row of observedRows) {
+      if (!row.isConnected()) continue;
+      const list = row.element.closest('[role="listitem"]')?.parentElement;
+      if (list && !list.closest(SIDEBAR_SELECTOR)) scopes.add(list);
+    }
+    inert.sync(scopes);
+  };
   let snapshot: ThreadTreeSnapshot | undefined;
   /** External Thread link snapshots from page events, keyed by provider ID. */
   const externalLinks = new Map<string, ThreadLinksV1>();
@@ -842,6 +855,7 @@ export function activate(
       setSidebarThreadTreeRowHidden(api, previous, false);
     }
     lastTouchedRows = touched;
+    syncInert();
     syncObserverScope();
   };
 
@@ -919,7 +933,10 @@ export function activate(
           if (mutations.some((m) => isSidebarMutationRelevant(m, false))) scheduleApply();
           return;
         }
-        if (mutations.some((m) => isSidebarMutationRelevant(m, true))) scheduleApply();
+        if (!mutations.some((m) => isSidebarMutationRelevant(m, true))) return;
+        // Before Desktop can measure a native row that was just hidden, not on the next pass.
+        syncInert();
+        scheduleApply();
       })
     : null;
 
@@ -1029,6 +1046,8 @@ export function activate(
         subtree: true,
       });
     }
+    // Mutations of a new sidebar reached no observer until now.
+    syncInert();
   };
 
   const syncObserverScope = (): void => {
@@ -1139,6 +1158,7 @@ export function activate(
     stopSettingsWatch();
     stopThreadLinksWatch();
     disconnectObservers();
+    inert.release();
     clearSidebarThreadTree(api, root);
     lastTouchedRows.clear();
   };
@@ -1150,6 +1170,11 @@ export function activate(
     stopThreadLinksWatch();
     disconnectObservers();
     cancelSidebarThreadTreeMotion();
+  });
+  // The host reclaims marks and mounted DOM, but not `inert` on Desktop's own elements. Tracked on
+  // its own so that it runs even if another teardown throws.
+  api.track(() => {
+    inert.release();
   });
 
   mountSidebarThreadTreePathColors(api, root);
