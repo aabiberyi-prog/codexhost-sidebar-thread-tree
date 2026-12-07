@@ -5,7 +5,7 @@
     "en": "Sidebar Thread Tree",
     "zh-CN": "侧栏委派树"
   },
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": {
     "en": "Folds delegated Threads under their parent and keeps Threads joined by a context handoff side by side, in Desktop and Web.",
     "zh-CN": "把委派出去的子会话收进父会话下方，上下文交接前后的会话并排相连，桌面端和网页端都能用。"
