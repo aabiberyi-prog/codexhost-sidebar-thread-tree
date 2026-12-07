@@ -19,7 +19,10 @@ import {
 /**
  * DOM for the delegated-children tree of Codex Desktop's sidebar. Native nodes are never moved,
  * wrapped or cloned, and native elements are only decorated or hidden through `api.dom.mark` +
- * `desktop.css` so disabling the extension restores the native sidebar cleanly.
+ * `desktop.css` so disabling the extension restores the native sidebar cleanly. The one exception
+ * is `inert` on the native elements `desktop.css` hides (`createSidebarThreadTreeInert`): no mark
+ * or style can stand in for the attribute Desktop checks, and it is lifted again whenever an
+ * element shows, and when the extension stops or the host aborts it.
  *
  * On a native root row, a toggle is laid over its Agent icon, and the summary line or the
  * children are mounted in the row's own listitem, after Desktop's content. A tree drawn in place
@@ -460,6 +463,54 @@ function setMark(
   const has = target.hasAttribute(markAttribute(api.id, name));
   if (present && !has) api.dom.mark(target, name);
   else if (!present && has) api.dom.unmark(target, name);
+}
+
+/** Keeps the native elements `desktop.css` hides inert, and only those. */
+export interface SidebarThreadTreeInert {
+  /** Makes what is hidden under `scopes` inert, and lifts it from everything else this made inert. */
+  sync(scopes: Iterable<ParentNode>): void;
+  /** Lifts `inert` from every element this made inert. */
+  release(): void;
+}
+
+/**
+ * Desktop keeps the open Thread in view by measuring its native row and scrolling the sidebar to
+ * center that row when it looks out of view, unless the row is inside `[inert]`. A row hidden with
+ * `display: none` measures as an empty rectangle at the viewport's origin, above the sidebar, so
+ * opening a Thread shown in a tree would throw the sidebar to the top. `inert` changes nothing else
+ * for an element that is not displayed. The elements are found with the selectors `desktop.css`
+ * hides them by, so a native element that shows again, moves elsewhere or leaves the page loses
+ * `inert` on the next sync; an element Desktop made inert itself is left alone.
+ */
+export function createSidebarThreadTreeInert(apiId: string): SidebarThreadTreeInert {
+  const hiddenSelector = [
+    `[${markAttribute(apiId, "hidden")}]`,
+    `[${markAttribute(apiId, "anchor")}] > :not(.${SIDEBAR_TREE_VIRTUAL_CLASS})`,
+  ].join(", ");
+  const owned = new Set<Element>();
+  return {
+    sync(scopes) {
+      const hidden = new Set<Element>();
+      for (const scope of scopes)
+        for (const element of scope.querySelectorAll(hiddenSelector)) hidden.add(element);
+      for (const element of owned) {
+        if (hidden.has(element)) continue;
+        owned.delete(element);
+        element.removeAttribute("inert");
+      }
+      for (const element of hidden) {
+        if (!owned.has(element)) {
+          if (element.hasAttribute("inert")) continue;
+          owned.add(element);
+        }
+        if (!element.hasAttribute("inert")) element.setAttribute("inert", "");
+      }
+    },
+    release() {
+      for (const element of owned) element.removeAttribute("inert");
+      owned.clear();
+    },
+  };
 }
 
 /** Whether a native row has the parts the tree is attached to. */
