@@ -1198,3 +1198,581 @@ describe("external handoff links on Web", () => {
     expect(msgQuerySpy).not.toHaveBeenCalled();
   });
 });
+
+/** A Thread in codexhost Web's sidebar from 0.37.2 on. */
+interface Listed {
+  id: string;
+  /** Pinned: Web lists it in Pinned too, and its rows say so. */
+  pinned?: boolean;
+  /** `data-session-status` of the row's time. */
+  status?: "ongoing" | "warning" | "done";
+  /** Agent icon on the row (defaults to `"codex"` unless `roleAvatar` is set). */
+  agent?: string;
+  /** Group member prefix before the title, as codexhost 0.38.0 renders it. */
+  group?: { roomId: string; name: string };
+  /** Role badge before the title, and by default its circular avatar in place of an agent icon. */
+  role?: string;
+  /** Whether the row shows a Role avatar instead of an agent icon (defaults to `Boolean(role)`). */
+  roleAvatar?: boolean;
+  /** Extra class on the row, to tell which row `templateRow()` copied. */
+  rowClass?: string;
+  /** `aria-selected="true"` on the row. */
+  selected?: boolean;
+}
+
+/**
+ * A branch of codexhost Web 0.37.2+'s sidebar (SessionRow.tsx), with the hooks Web gives it: the
+ * row inside Web's hover card; the title in a group with what Web sets before it, so nothing
+ * follows the title; then the end of the row, the time and Web's row buttons
+ * (`[data-row-actions]`), which take the time's place under the pointer. Pinned lists a Thread
+ * under a `session:` key and Recent under `recent:`; the rows of a pinned Thread say so. Group
+ * member and Role rows carry `[data-group-prefix]`, `[data-role-badge]` and `[data-role-avatar]`
+ * in place of `[data-harness-id]`.
+ */
+function currentBranch(key: "session" | "recent", thread: Listed): HTMLElement {
+  const pinned = thread.pinned === true;
+  const agent = thread.agent ?? "codex";
+  const hasRoleAvatar = thread.roleAvatar ?? Boolean(thread.role);
+  const identity = hasRoleAvatar
+    ? `<span role="img" aria-label="${thread.role ?? "Reviewer"} · Pi" data-role-avatar=""><img alt="" width="22" height="22"></span>`
+    : `<span data-harness-id="${agent}" role="img" aria-label="${agent === "codex" ? "Codex" : agent}"><svg></svg></span>`;
+  const groupPrefix = thread.group
+    ? `<span data-group-prefix="" data-group-room-id="${thread.group.roomId}"><span>${thread.group.name}</span><span>/</span></span>`
+    : "";
+  const roleBadge = thread.role ? `<span data-role-badge="">${thread.role}</span>` : "";
+  const rowClass = thread.rowClass ? `sessionRow ${thread.rowClass}` : "sessionRow";
+  const holder = document.createElement("div");
+  holder.innerHTML = `<div class="branch" data-thread-branch="${thread.id}"><span class="hoverCard"><div data-row-key="${key}:${thread.id}" data-thread-depth="0" data-thread-sortable="${String(key === "recent")}" data-thread-pinned="${String(pinned)}" role="treeitem" aria-selected="${String(thread.selected === true)}" aria-level="1" tabindex="-1" draggable="true" class="${rowClass}"><div class="sessionMain"><span class="slot"><div data-slot="sidebar.session.row.identity" style="display: contents;">${identity}</div><span class="statusOverlay"><div data-slot="sidebar.session.row.leading" style="display: contents;"></div></span></span><span class="titleGroup"><div data-slot="sidebar.session.row.titlePrefix" style="display: contents;">${groupPrefix}${roleBadge}</div><span data-session-title="true" class="title"><span class="titleText">Plan ${thread.id}</span></span></span><span class="trailing"><span class="time"${thread.status ? ` data-session-status="${thread.status}"` : ""}>5天</span><span data-row-actions="" class="rowActions"><span><button type="button" aria-label="会话“Plan ${thread.id}”的操作" aria-haspopup="menu" aria-expanded="false"><svg></svg></button></span><span class="quickActions"><div data-slot="sidebar.workspaces.session.row.action" style="display: contents;"><button type="button" aria-label="归档会话"><svg></svg></button><button type="button" aria-label="${pinned ? "取消置顶" : "置顶会话"}"><svg></svg></button></div></span></span></span></div></div></span><span role="status"></span></div>`;
+  return must(holder.firstElementChild as HTMLElement | null, `${thread.id}'s branch`);
+}
+
+/**
+ * codexhost Web 0.37.2's sidebar (WorkspaceBrowser.tsx): Pinned, marked `data-sidebar-pinned`, lists
+ * the pinned Threads after its heading; Recent lists the latest Threads, pinned ones too; a project
+ * lists its own. `marked: false` is a codexhost that does not mark Pinned.
+ */
+function currentSidebar(layout: {
+  pinned?: readonly Listed[];
+  recent?: readonly Listed[];
+  projects?: readonly (readonly Listed[])[];
+  marked?: boolean;
+}): { pinned: HTMLElement | null; recent: HTMLElement | null; projects: HTMLElement[] } {
+  const region = document.createElement("div");
+  region.setAttribute("data-cx-region", "sidebar");
+  const threads = document.createElement("div");
+  threads.setAttribute("role", "tree");
+  region.append(threads);
+  let pinned: HTMLElement | null = null;
+  if (layout.pinned) {
+    pinned = document.createElement("div");
+    pinned.setAttribute("role", "group");
+    pinned.setAttribute("aria-label", "置顶");
+    if (layout.marked !== false) pinned.setAttribute("data-sidebar-pinned", "true");
+    pinned.innerHTML =
+      '<div role="treeitem" tabindex="0" data-row-key="section:pinned" aria-expanded="true">置顶</div>';
+    for (const thread of layout.pinned) pinned.append(currentBranch("session", thread));
+    threads.append(pinned);
+  }
+  const listOf = (key: "session" | "recent", listed: readonly Listed[]): HTMLElement => {
+    const section = document.createElement("div");
+    section.setAttribute("data-sidebar-group", "");
+    const list = document.createElement("div");
+    list.setAttribute("role", "group");
+    for (const thread of listed) list.append(currentBranch(key, thread));
+    section.append(list);
+    threads.append(section);
+    return list;
+  };
+  const recent = layout.recent ? listOf("recent", layout.recent) : null;
+  const projects = (layout.projects ?? []).map((listed) => listOf("session", listed));
+  document.body.append(region);
+  return { pinned, recent, projects };
+}
+
+/** A Thread's branch among the branches of a list. */
+function branchIn(list: Element | null | undefined, threadId: string): HTMLElement {
+  return must(
+    list?.querySelector<HTMLElement>(`:scope > [data-thread-branch="${threadId}"]`),
+    `${threadId}'s branch`,
+  );
+}
+
+/** The marks the extension set on an element of Web's. */
+const marksOf = (element: Element) =>
+  element.getAttributeNames().filter((name) => name.startsWith("data-cx-ext-"));
+
+const MOUNT = "[data-cx-web-ext-mount]";
+
+describe("the lists a Web handoff chain shows in", () => {
+  /** b continues a, which handed its context off to it; x stands on its own. */
+  const continued = () =>
+    tree(
+      {
+        a: { harnessId: "claude-code", title: "Plan a" },
+        b: { title: "Plan b", updatedAtMs: NOW - 60_000 },
+        x: { title: "Plan x" },
+      },
+      { b: { sourceThreadId: "a", createdAtMs: 5 } },
+    );
+  const pinnedA: Listed = { id: "a", pinned: true };
+  const pinnedB: Listed = { id: "b", pinned: true };
+
+  it("leaves Pinned alone when a pinned Thread hands off to one Recent lists, and folds it there", async () => {
+    document.documentElement.lang = "zh-CN";
+    const page = currentSidebar({ pinned: [pinnedA], recent: [{ id: "b" }, pinnedA] });
+    webApi(continued());
+    await settle();
+
+    expect(page.pinned?.querySelector(MOUNT)).toBeNull();
+    expect(marksOf(branchIn(page.pinned, "a"))).toEqual([]);
+    // Recent holds the chain where the newest Thread stands; the pinned one folds under it.
+    const group = must(
+      branchIn(page.recent, "b").querySelector<HTMLElement>(".cxh-handoff"),
+      "group in Recent",
+    );
+    expect(group.getAttribute("data-mode")).toBe("root");
+    expect(hidden(branchIn(page.recent, "a"))).toBe(true);
+    expect(shownIn(group)).toEqual(["cxh-handoff-fold"]);
+    expect(foldIn(group, "a").textContent).toBe("1 个已转接会话");
+  });
+
+  it("leaves Pinned alone when no list shows the Thread a pinned one handed off to, and draws it in Recent", async () => {
+    const page = currentSidebar({ pinned: [pinnedA], recent: [pinnedA, { id: "x" }] });
+    const pinned = must(page.pinned, "Pinned");
+    const before = pinned.outerHTML;
+    webApi(continued());
+    await settle();
+
+    expect(pinned.outerHTML).toBe(before);
+    // In Recent, the newest Thread is drawn where the pinned one stands, the line after it.
+    const host = branchIn(page.recent, "a");
+    expect(marksOf(host)).toEqual([`data-cx-ext-${ID}-anchor`]);
+    const group = must(host.querySelector<HTMLElement>(".cxh-handoff"), "group in Recent");
+    expect(group.getAttribute("data-mode")).toBe("virtual");
+    expect(shownIn(group)).toEqual(["handoff:b", "cxh-handoff-fold"]);
+  });
+
+  it("shows a pinned Thread that continues one Pinned does not list as a plain row in Pinned", async () => {
+    const page = currentSidebar({ pinned: [pinnedB], recent: [pinnedB, { id: "a" }] });
+    webApi(continued());
+    await settle();
+
+    const own = branchIn(page.pinned, "b");
+    expect(marksOf(own)).toEqual([]);
+    expect(own.querySelector(MOUNT)).toBeNull();
+    expect(page.pinned?.querySelector("[data-handoff-fold]")).toBeNull();
+    expect(page.pinned?.querySelector('[data-cxh-row-key="handoff:a"]')).toBeNull();
+    // Recent lists both, and holds the chain.
+    expect(branchIn(page.recent, "b").querySelector('[data-handoff-fold="a"]')).not.toBeNull();
+    expect(hidden(branchIn(page.recent, "a"))).toBe(true);
+  });
+
+  it("keeps a chain whose Threads are all pinned in Pinned, with Web's own rows only", async () => {
+    const page = currentSidebar({ pinned: [pinnedA, pinnedB], recent: [pinnedB, pinnedA] });
+    webApi(continued());
+    await settle();
+
+    const group = must(
+      branchIn(page.pinned, "a").querySelector<HTMLElement>(".cxh-handoff"),
+      "group in Pinned",
+    );
+    expect(group.getAttribute("data-mode")).toBe("virtual");
+    expect(hidden(branchIn(page.pinned, "b"))).toBe(true);
+    expect(shownIn(group)).toEqual(["session:b", "cxh-handoff-fold"]);
+    foldIn(group, "a").click();
+    expect(shownIn(group)).toEqual(["session:b", "cxh-handoff-fold", "session:a"]);
+    expect(page.pinned?.querySelector('[data-cxh-row-key^="handoff:"]')).toBeNull();
+  });
+
+  it("shows a chain only in the list of its newest Thread when two other lists hold its Threads", async () => {
+    const page = currentSidebar({ projects: [[{ id: "a" }], [{ id: "b" }]] });
+    webApi(continued());
+    await settle();
+
+    const [p, q] = page.projects;
+    const older = branchIn(p, "a");
+    expect(marksOf(older)).toEqual([]);
+    expect(older.querySelector(MOUNT)).toBeNull();
+    const group = must(branchIn(q, "b").querySelector<HTMLElement>(".cxh-handoff"), "group in Q");
+    expect(group.getAttribute("data-mode")).toBe("root");
+    foldIn(group, "a").click();
+    expect(shownIn(group)).toEqual(["cxh-handoff-fold", "handoff:a"]);
+  });
+
+  it("draws a row without Web's buttons, with its own time, neither pinned nor draggable, that opens its Thread", async () => {
+    document.documentElement.lang = "zh-CN";
+    // Recent with an unread Thread that is not pinned; then with the pinned one only, so that the
+    // only rows to copy are a pinned Thread's.
+    const layouts: Listed[][] = [[pinnedA, { id: "x", status: "done" }], [pinnedA]];
+    for (const recent of layouts) {
+      const page = currentSidebar({ pinned: [pinnedA], recent });
+      const { openThread, stop } = webApi(continued());
+      await settle();
+
+      const unit = must(
+        branchIn(page.recent, "a").querySelector<HTMLElement>(".cxh-handoff-unit"),
+        "the drawn Thread's unit",
+      );
+      const drawn = must(
+        unit.querySelector<HTMLElement>('[data-cxh-row-key="handoff:b"]'),
+        "drawn row",
+      );
+      expect(drawn.querySelector("[data-row-actions]")).toBeNull();
+      expect(unit.querySelectorAll("button")).toHaveLength(0);
+      const time = must(drawn.querySelector<HTMLElement>(".time"), "time");
+      expect(time.textContent).toBe(webTimeLabel(NOW - 60_000, NOW, true));
+      expect(time.hasAttribute("data-session-status")).toBe(false);
+      expect(drawn.hasAttribute("data-thread-pinned")).toBe(false);
+      expect(drawn.hasAttribute("data-thread-sortable")).toBe(false);
+      expect(drawn.getAttribute("draggable")).toBe("false");
+      // Under the pointer, where Web hides the time for its buttons, the time shows as its row does.
+      expect(
+        webCss((_, body) => /visibility:\s*inherit\s*!important/u.test(body)).some(
+          ({ selector }) => time.matches(selector),
+        ),
+      ).toBe(true);
+
+      drawn.querySelector<HTMLElement>(".titleText")?.click();
+      expect(openThread).toHaveBeenCalledWith("b");
+      // A secondary press does nothing, as before.
+      const menu = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+      expect(drawn.dispatchEvent(menu)).toBe(false);
+      expect(openThread).toHaveBeenCalledTimes(1);
+      stop();
+      document.body.replaceChildren();
+    }
+  });
+
+  it("leaves out Web's buttons and writes the time on rows whose end follows the title", async () => {
+    document.documentElement.lang = "zh-CN";
+    const list = webSidebar();
+    const a = webRow(list, "a", "Plan a", "claude-code");
+    webApi(continued());
+    await settle();
+
+    const drawn = must(
+      a.branch.querySelector<HTMLElement>('[data-cxh-row-key="handoff:b"]'),
+      "drawn row",
+    );
+    expect(drawn.querySelectorAll("button")).toHaveLength(0);
+    expect(drawn.querySelector(".rowActions")).toBeNull();
+    expect(drawn.querySelector(".time")?.textContent).toBe(webTimeLabel(NOW - 60_000, NOW, true));
+  });
+
+  it("takes a list whose rows are all pinned for Pinned on a codexhost that does not mark it", async () => {
+    const page = currentSidebar({ pinned: [pinnedA], recent: [pinnedA, { id: "x" }], marked: false });
+    const pinned = must(page.pinned, "Pinned");
+    const before = pinned.outerHTML;
+    webApi(continued());
+    await settle();
+
+    expect(pinned.outerHTML).toBe(before);
+    expect(
+      shownIn(must(branchIn(page.recent, "a").querySelector(".cxh-handoff"), "group in Recent")),
+    ).toEqual(["handoff:b", "cxh-handoff-fold"]);
+  });
+
+  it("cleans group prefixes, Role badges, Role avatars, room ids and extension marks when copying a group member's row, and fills its own icon", async () => {
+    document.documentElement.lang = "zh-CN";
+    // Case 1: Only a group member row exists in the sidebar; the drawn Thread's agent has no
+    // sampled icon and falls back to harness-icons/<id> via harnesses.describe().
+    {
+      const page = currentSidebar({
+        recent: [
+          {
+            id: "a",
+            group: { roomId: "room-demo-1", name: "设计评审组" },
+            role: "评审员",
+          },
+        ],
+      });
+      const templateBranch = branchIn(page.recent, "a");
+      const templateRow = must(templateBranch.querySelector<HTMLElement>("[data-row-key]"), "row a");
+      // Simulate extension marks on the template branch/row, a stray room id attribute, and a
+      // Role badge sitting outside titlePrefix (older layout).
+      templateBranch.setAttribute(`data-cx-ext-${ID}-grouped`, "");
+      templateRow.setAttribute("data-group-room-id", "room-demo-1");
+      templateRow.setAttribute("data-cxh-icon", "");
+      templateRow.querySelector("[data-group-prefix]")?.setAttribute("data-cxh-group-prefix", "");
+      const strayBadge = document.createElement("span");
+      strayBadge.setAttribute("data-role-badge", "");
+      strayBadge.textContent = "外置角色";
+      templateRow.querySelector(".titleGroup")?.append(strayBadge);
+
+      const { openThread, stop } = webApi(
+        tree(
+          {
+            a: { harnessId: "codex", title: "Plan a" },
+            b: { harnessId: "gemini", title: "Plan b", updatedAtMs: NOW - 60_000 },
+          },
+          { b: { sourceThreadId: "a", createdAtMs: 5 } },
+        ),
+      );
+      await settle();
+
+      const unit = must(
+        templateBranch.querySelector<HTMLElement>(".cxh-handoff-unit"),
+        "drawn Thread's unit",
+      );
+      const drawn = must(
+        unit.querySelector<HTMLElement>('[data-cxh-row-key="handoff:b"]'),
+        "drawn row",
+      );
+      expect(
+        drawn.querySelector('[data-slot="sidebar.session.row.titlePrefix"]')?.childNodes,
+      ).toHaveLength(0);
+      expect(unit.querySelector("[data-group-prefix]")).toBeNull();
+      expect(unit.querySelector("[data-role-badge]")).toBeNull();
+      expect(unit.querySelector("[data-role-avatar]")).toBeNull();
+      expect(unit.querySelector("[data-group-room-id]")).toBeNull();
+      const copiedExtMarks = [unit, ...unit.querySelectorAll("*")].flatMap((el) =>
+        el.getAttributeNames().filter((name) => name.startsWith("data-cx-ext-")),
+      );
+      expect(copiedExtMarks).toEqual([]);
+      const copiedCxhAttrs = [unit, ...unit.querySelectorAll("*")].flatMap((el) =>
+        el
+          .getAttributeNames()
+          .filter(
+            (name) =>
+              name.startsWith("data-cxh-") &&
+              name !== "data-cxh-row-key" &&
+              name !== "data-cxh-time",
+          ),
+      );
+      expect(copiedCxhAttrs).toEqual([]);
+
+      const icon = must(
+        drawn.querySelector<HTMLElement>(
+          '[data-slot="sidebar.session.row.identity"] [data-harness-id]',
+        ),
+        "drawn agent icon",
+      );
+      expect(icon.getAttribute("data-harness-id")).toBe("gemini");
+      expect(icon.getAttribute("role")).toBe("img");
+      expect(icon.getAttribute("aria-label")).toBe("Gemini CLI");
+      expect(icon.querySelector("img")?.getAttribute("src")).toBe(
+        "http://localhost/base/harness-icons/gemini",
+      );
+      expect(drawn.querySelector(".titleText")?.textContent).toBe("Plan b");
+      expect(drawn.querySelector(".time")?.textContent).toBe(webTimeLabel(NOW - 60_000, NOW, true));
+      expect(drawn.querySelector("[data-row-actions]")).toBeNull();
+      expect(unit.querySelectorAll("button")).toHaveLength(0);
+      expect(drawn.hasAttribute("data-thread-pinned")).toBe(false);
+      expect(drawn.hasAttribute("data-thread-sortable")).toBe(false);
+      expect(drawn.getAttribute("draggable")).toBe("false");
+
+      drawn.querySelector<HTMLElement>(".titleText")?.click();
+      expect(openThread).toHaveBeenCalledWith("b");
+      const menu = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+      expect(drawn.dispatchEvent(menu)).toBe(false);
+      expect(openThread).toHaveBeenCalledTimes(1);
+
+      stop();
+      document.body.replaceChildren();
+    }
+
+    // Case 2: Only unselected row is a group member row, while a selected row elsewhere in the
+    // sidebar supplies the drawn Thread's native agent icon.
+    {
+      const page = currentSidebar({
+        recent: [
+          { id: "open", agent: "claude-code", selected: true },
+          {
+            id: "a",
+            group: { roomId: "room-demo-2", name: "测试讨论组" },
+            role: "架构师",
+          },
+        ],
+      });
+      branchIn(page.recent, "open")
+        .querySelector('[data-harness-id="claude-code"] svg')
+        ?.setAttribute("data-sample-svg", "claude");
+
+      const { stop } = webApi(
+        tree(
+          {
+            open: { harnessId: "claude-code", title: "Plan open" },
+            a: { harnessId: "codex", title: "Plan a" },
+            b: { harnessId: "claude-code", title: "Plan b", updatedAtMs: NOW - 120_000 },
+          },
+          { b: { sourceThreadId: "a", createdAtMs: 5 } },
+        ),
+      );
+      await settle();
+
+      const drawn = must(
+        branchIn(page.recent, "a").querySelector<HTMLElement>('[data-cxh-row-key="handoff:b"]'),
+        "drawn row with sampled icon",
+      );
+      expect(drawn.querySelector("[data-group-prefix]")).toBeNull();
+      expect(drawn.querySelector("[data-role-badge]")).toBeNull();
+      expect(drawn.querySelector("[data-role-avatar]")).toBeNull();
+      expect(drawn.querySelector("[data-group-room-id]")).toBeNull();
+      const icon = must(
+        drawn.querySelector<HTMLElement>(
+          '[data-slot="sidebar.session.row.identity"] [data-harness-id="claude-code"]',
+        ),
+        "sampled agent icon",
+      );
+      expect(icon.querySelector('svg[data-sample-svg="claude"]')).not.toBeNull();
+      expect(drawn.querySelector(".titleText")?.textContent).toBe("Plan b");
+      expect(drawn.querySelector(".time")?.textContent).toBe(
+        webTimeLabel(NOW - 120_000, NOW, true),
+      );
+      stop();
+      document.body.replaceChildren();
+    }
+
+    // Case 3: Agent with neither a sidebar sample nor a harnesses.describe() entry falls back to
+    // `harness-icons/<id>` inside the identity slot.
+    {
+      const page = currentSidebar({
+        recent: [{ id: "a", role: "顾问" }],
+      });
+      const { stop } = webApi(
+        tree(
+          {
+            a: { harnessId: "codex", title: "Plan a" },
+            b: { harnessId: "opencode", title: "Plan b", updatedAtMs: NOW - 60_000 },
+          },
+          { b: { sourceThreadId: "a", createdAtMs: 5 } },
+        ),
+      );
+      await settle();
+
+      const drawn = must(
+        branchIn(page.recent, "a").querySelector<HTMLElement>('[data-cxh-row-key="handoff:b"]'),
+        "drawn row with URL fallback icon",
+      );
+      expect(drawn.querySelector("[data-role-badge]")).toBeNull();
+      expect(drawn.querySelector("[data-role-avatar]")).toBeNull();
+      const icon = must(
+        drawn.querySelector<HTMLElement>(
+          '[data-slot="sidebar.session.row.identity"] [data-harness-id="opencode"]',
+        ),
+        "fallback URL icon",
+      );
+      expect(icon.getAttribute("aria-label")).toBe("opencode");
+      expect(icon.querySelector("img")?.getAttribute("src")).toMatch(/\/harness-icons\/opencode$/u);
+      stop();
+      document.body.replaceChildren();
+    }
+  });
+
+  it("prefers a clean row over a group member or Role row when choosing a template", async () => {
+    document.documentElement.lang = "zh-CN";
+    // Case 1: Group member first, clean unpinned row second -> copies the clean unpinned row.
+    {
+      const page = currentSidebar({
+        recent: [
+          {
+            id: "a",
+            group: { roomId: "room-demo-1", name: "设计评审组" },
+            role: "评审员",
+            rowClass: "from-member",
+          },
+          { id: "x", agent: "codex", rowClass: "from-clean" },
+        ],
+      });
+      const { stop } = webApi(continued());
+      await settle();
+
+      const drawn = must(
+        branchIn(page.recent, "a").querySelector<HTMLElement>('[data-cxh-row-key="handoff:b"]'),
+        "drawn row",
+      );
+      expect(drawn.classList.contains("from-clean")).toBe(true);
+      expect(drawn.classList.contains("from-member")).toBe(false);
+      expect(
+        drawn.querySelector('[data-slot="sidebar.session.row.titlePrefix"]')?.childNodes,
+      ).toHaveLength(0);
+      expect(drawn.querySelector("[data-group-prefix]")).toBeNull();
+      expect(drawn.querySelector("[data-role-badge]")).toBeNull();
+      expect(drawn.querySelector("[data-role-avatar]")).toBeNull();
+      expect(drawn.querySelector("[data-harness-id]")?.getAttribute("data-harness-id")).toBe(
+        "codex",
+      );
+      stop();
+      document.body.replaceChildren();
+    }
+
+    // Case 2: Unpinned group member first, clean pinned row second, no clean unpinned row ->
+    // copies the clean pinned row instead of the group member row.
+    {
+      const page = currentSidebar({
+        recent: [
+          {
+            id: "a",
+            group: { roomId: "room-demo-1", name: "设计评审组" },
+            role: "评审员",
+            rowClass: "from-member",
+          },
+          { id: "x", pinned: true, agent: "codex", rowClass: "from-pinned-clean" },
+        ],
+      });
+      const { stop } = webApi(continued());
+      await settle();
+
+      const drawn = must(
+        branchIn(page.recent, "a").querySelector<HTMLElement>('[data-cxh-row-key="handoff:b"]'),
+        "drawn row from pinned clean template",
+      );
+      expect(drawn.classList.contains("from-pinned-clean")).toBe(true);
+      expect(drawn.classList.contains("from-member")).toBe(false);
+      expect(drawn.hasAttribute("data-thread-pinned")).toBe(false);
+      expect(drawn.querySelector("[data-row-actions]")).toBeNull();
+      expect(drawn.querySelector("[data-harness-id]")?.getAttribute("data-harness-id")).toBe(
+        "codex",
+      );
+      stop();
+      document.body.replaceChildren();
+    }
+
+    // Case 3: Clean pinned row first, unpinned Role-only row second, clean unpinned row third ->
+    // still picks the clean unpinned row.
+    {
+      const page = currentSidebar({
+        recent: [
+          { id: "a", pinned: true, agent: "codex", rowClass: "from-pinned-clean" },
+          { id: "r", role: "编辑", rowClass: "from-role" },
+          { id: "x", agent: "codex", rowClass: "from-clean" },
+        ],
+      });
+      const { stop } = webApi(continued());
+      await settle();
+
+      const drawn = must(
+        branchIn(page.recent, "a").querySelector<HTMLElement>('[data-cxh-row-key="handoff:b"]'),
+        "drawn row skipping pinned and role rows",
+      );
+      expect(drawn.classList.contains("from-clean")).toBe(true);
+      expect(drawn.classList.contains("from-role")).toBe(false);
+      expect(drawn.classList.contains("from-pinned-clean")).toBe(false);
+      stop();
+      document.body.replaceChildren();
+    }
+  });
+
+  it("still draws a clean row without buttons when only a pinned Thread's row can be copied", async () => {
+    document.documentElement.lang = "zh-CN";
+    const page = currentSidebar({ pinned: [pinnedA], recent: [pinnedA] });
+    webApi(continued());
+    await settle();
+
+    const unit = must(
+      branchIn(page.recent, "a").querySelector<HTMLElement>(".cxh-handoff-unit"),
+      "drawn unit",
+    );
+    const drawn = must(
+      unit.querySelector<HTMLElement>('[data-cxh-row-key="handoff:b"]'),
+      "drawn row",
+    );
+    expect(drawn.querySelector("[data-row-actions]")).toBeNull();
+    expect(unit.querySelectorAll("button")).toHaveLength(0);
+    expect(drawn.hasAttribute("data-thread-pinned")).toBe(false);
+    expect(drawn.getAttribute("draggable")).toBe("false");
+    expect(drawn.querySelector("[data-harness-id]")?.getAttribute("data-harness-id")).toBe("codex");
+    expect(drawn.querySelector(".titleText")?.textContent).toBe("Plan b");
+    expect(drawn.querySelector(".time")?.textContent).toBe(webTimeLabel(NOW - 60_000, NOW, true));
+  });
+});

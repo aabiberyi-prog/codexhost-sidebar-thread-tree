@@ -999,7 +999,16 @@ var ICON_MARK_ATTRIBUTE = "data-cxh-icon";
 var TITLE_PREFIXES = ["[data-group-prefix]", "[data-role-badge]"];
 var TITLE_SELECTOR = "[data-session-title]";
 var SUMMARY_SELECTOR = "[data-thread-summary]";
+var IDENTITY_SLOT_SELECTOR = '[data-slot="sidebar.session.row.identity"]';
 var LEADING_SLOT_SELECTOR = '[data-slot="sidebar.session.row.leading"]';
+var TITLE_PREFIX_SLOT_SELECTOR = '[data-slot="sidebar.session.row.titlePrefix"]';
+var NON_PLAIN_ROW_SELECTOR = "[data-group-prefix], [data-role-badge], [data-role-avatar]";
+var GROUP_ROOM_ATTRIBUTE = "data-group-room-id";
+var ROW_ACTIONS_SELECTOR = "[data-row-actions]";
+var DRAWN_TIME_ATTRIBUTE = "data-cxh-time";
+var PINNED_ROW_ATTRIBUTE = "data-thread-pinned";
+var PINNED_LIST_SELECTOR = '[data-sidebar-pinned="true"]';
+var PINNED_MARK_SELECTOR = "[data-sidebar-pinned]";
 var SIDEBAR_REGION_SELECTOR3 = '[data-cx-region="sidebar"]';
 var GROUP_CLASS = "cxh-handoff";
 var UNIT_CLASS = "cxh-handoff-unit";
@@ -1210,6 +1219,18 @@ function activateWebHandoffs(api, options = {}) {
     }
     return lists;
   };
+  const pinnedLists = (lists) => {
+    const scope = root.querySelector(SIDEBAR_REGION_SELECTOR3) ?? root;
+    const marked = scope.querySelector(PINNED_MARK_SELECTOR) !== null;
+    const pinned = /* @__PURE__ */ new Set();
+    for (const [list, entries] of lists) {
+      if (marked ? list.closest(PINNED_LIST_SELECTOR) !== null : entries.every(
+        ({ branch }) => branch.querySelector(ROW_SELECTOR2)?.getAttribute(PINNED_ROW_ATTRIBUTE) === "true"
+      ))
+        pinned.add(list);
+    }
+    return pinned;
+  };
   const chineseLocale = () => /^zh\b/iu.test(root.documentElement.lang || view.navigator.language || "");
   const sampledIcon = (agent) => {
     if (!agent) return null;
@@ -1219,17 +1240,28 @@ function activateWebHandoffs(api, options = {}) {
     }
     return null;
   };
+  const isCleanTemplate = (row) => row.querySelector(ICON_SELECTOR) !== null && !row.hasAttribute(GROUP_ROOM_ATTRIBUTE) && row.querySelector(NON_PLAIN_ROW_SELECTOR) === null;
   const templateRow = () => {
+    let pinned = null;
+    let other = null;
+    let fallbackClean = null;
     let fallback = null;
     for (const row of root.querySelectorAll(
       `${ROW_SELECTOR2}[data-thread-depth="0"]`
     )) {
       if (row.closest(MOUNT_SELECTOR) || !row.closest(BRANCH_SELECTOR)) continue;
+      const clean = isCleanTemplate(row);
+      if (clean) fallbackClean ??= row;
       fallback ??= row;
-      if (row.getAttribute("aria-selected") !== "true" && !row.hasAttribute("aria-expanded"))
-        return row;
+      if (row.getAttribute("aria-selected") === "true" || row.hasAttribute("aria-expanded")) continue;
+      if (clean) {
+        if (row.getAttribute(PINNED_ROW_ATTRIBUTE) !== "true") return row;
+        pinned ??= row;
+      } else {
+        other ??= row;
+      }
     }
-    return fallback;
+    return pinned ?? other ?? fallbackClean ?? fallback;
   };
   const drawnBranch = (threadId, info) => {
     const template = templateRow();
@@ -1246,6 +1278,13 @@ function activateWebHandoffs(api, options = {}) {
       holder = copy;
     }
     holder.append(template.cloneNode(true));
+    for (const element of [branch, ...branch.querySelectorAll("*")]) {
+      for (const name of [...element.getAttributeNames()]) {
+        if (name.startsWith("data-cxh-") || name === GROUP_ROOM_ATTRIBUTE) {
+          element.removeAttribute(name);
+        }
+      }
+    }
     const mirror = mirrorOf(branch);
     const row = mirror.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
     if (!row) return null;
@@ -1255,26 +1294,49 @@ function activateWebHandoffs(api, options = {}) {
     row.removeAttribute("aria-expanded");
     for (const element of row.querySelectorAll(SUMMARY_SELECTOR)) element.remove();
     for (const element of row.querySelectorAll(LEADING_SLOT_SELECTOR)) element.replaceChildren();
+    for (const element of row.querySelectorAll(TITLE_PREFIX_SLOT_SELECTOR))
+      element.replaceChildren();
+    for (const element of mirror.querySelectorAll(NON_PLAIN_ROW_SELECTOR))
+      if (element !== row) element.remove();
     const icon = row.querySelector(ICON_SELECTOR);
-    const sample = sampledIcon(info.agent);
     const agent = info.agent ?? "codex";
+    const sample = sampledIcon(agent);
     let describedHarness;
     const describeAgent = () => describedHarness ??= api.harnesses?.describe(agent);
+    const fillFallbackIcon = (target) => {
+      const described = describeAgent();
+      const name = described?.name ?? agent;
+      target.setAttribute("data-harness-id", agent);
+      target.setAttribute("role", "img");
+      target.setAttribute("aria-label", name);
+      target.setAttribute("title", name);
+      const image = root.createElement("img");
+      image.src = described?.icon ?? new URL(`harness-icons/${encodeURIComponent(agent)}`, root.baseURI).href;
+      image.width = ICON_PX;
+      image.height = ICON_PX;
+      image.alt = "";
+      image.draggable = false;
+      target.replaceChildren(image);
+    };
     if (icon) {
       if (sample) icon.replaceWith(sample.cloneNode(true));
-      else {
-        const described = describeAgent();
-        const name = described?.name ?? agent;
-        icon.setAttribute("data-harness-id", agent);
-        icon.setAttribute("aria-label", name);
-        icon.setAttribute("title", name);
-        const image = root.createElement("img");
-        image.src = described?.icon ?? new URL(`harness-icons/${encodeURIComponent(agent)}`, root.baseURI).href;
-        image.width = ICON_PX;
-        image.height = ICON_PX;
-        image.alt = "";
-        image.draggable = false;
-        icon.replaceChildren(image);
+      else fillFallbackIcon(icon);
+    } else {
+      const identity = row.querySelector(IDENTITY_SLOT_SELECTOR);
+      if (identity) {
+        if (sample) identity.replaceChildren(sample.cloneNode(true));
+        else {
+          const badge = root.createElement("span");
+          badge.style.display = "inline-flex";
+          badge.style.alignItems = "center";
+          badge.style.justifyContent = "center";
+          badge.style.width = `${String(ICON_PX)}px`;
+          badge.style.height = `${String(ICON_PX)}px`;
+          badge.style.flexShrink = "0";
+          badge.style.color = "inherit";
+          fillFallbackIcon(badge);
+          identity.replaceChildren(badge);
+        }
       }
     }
     const title = row.querySelector(TITLE_SELECTOR);
@@ -1283,13 +1345,25 @@ function activateWebHandoffs(api, options = {}) {
       const fallbackTitle = info.title ?? describeAgent()?.name ?? (agent === "codex" ? "Codex" : agent);
       titleText.textContent = fallbackTitle;
     }
-    const trailing = title?.nextElementSibling;
-    const time = trailing?.firstElementChild;
-    if (trailing && time) {
-      for (const sibling of [...trailing.children]) if (sibling !== time) sibling.remove();
+    const actions = row.querySelector(ROW_ACTIONS_SELECTOR);
+    const lead = actions?.parentElement?.firstElementChild;
+    let time = lead && lead !== actions ? lead : null;
+    if (!time) {
+      const trailing = title?.nextElementSibling;
+      time = trailing?.firstElementChild ?? null;
+      if (trailing && time) {
+        for (const sibling of [...trailing.children]) if (sibling !== time) sibling.remove();
+      }
+    }
+    for (const element of row.querySelectorAll(ROW_ACTIONS_SELECTOR)) element.remove();
+    if (time) {
       time.removeAttribute("data-session-status");
+      time.setAttribute(DRAWN_TIME_ATTRIBUTE, "");
       time.textContent = info.updatedAt === void 0 ? "" : webTimeLabel(info.updatedAt, now(), chineseLocale());
     }
+    row.removeAttribute(PINNED_ROW_ATTRIBUTE);
+    row.removeAttribute("data-thread-sortable");
+    row.setAttribute("draggable", "false");
     return mirror;
   };
   const unitOf = (group, wrapper) => group.units.find((unit) => group.wrappers.get(unit.threadId) === wrapper);
@@ -1607,6 +1681,10 @@ function activateWebHandoffs(api, options = {}) {
     const lists = nativeBranches();
     const info = (threadId) => Object.hasOwn(handoffs.threads, threadId) ? handoffs.threads[threadId] : void 0;
     const corroborated = new Set(handoffs.corroborated);
+    const describable = (threadId) => {
+      const described = info(threadId);
+      return described?.archived !== true && (Boolean(described?.title) || corroborated.has(threadId));
+    };
     const opened = activeThreadId ?? openOnPage();
     const openWay = wayUpFrom(opened);
     const reveal = (chainKey, older) => {
@@ -1709,7 +1787,8 @@ function activateWebHandoffs(api, options = {}) {
       if (host.lastElementChild !== group.mount.container) host.append(group.mount.container);
       return group;
     };
-    for (const [list, entries] of lists) {
+    const pinned = pinnedLists(lists);
+    const listed = [...lists].map(([list, entries]) => {
       const position = /* @__PURE__ */ new Map();
       const branchOf = /* @__PURE__ */ new Map();
       entries.forEach(({ branch, threadId }, index) => {
@@ -1717,13 +1796,21 @@ function activateWebHandoffs(api, options = {}) {
         branchOf.set(threadId, branch);
         position.set(threadId, index);
       });
-      for (const chain of chains) {
-        if (!chain.some((threadId) => branchOf.has(threadId))) continue;
-        const drawable = chain.filter((threadId) => {
-          if (branchOf.has(threadId)) return true;
-          const described = info(threadId);
-          return described?.archived !== true && (Boolean(described?.title) || corroborated.has(threadId));
-        });
+      return { list, position, branchOf, inPinned: pinned.has(list) };
+    });
+    const listedAnywhere = new Set(listed.flatMap(({ branchOf }) => [...branchOf.keys()]));
+    for (const chain of chains) {
+      const shown = chain.filter(
+        (threadId) => listedAnywhere.has(threadId) || describable(threadId)
+      );
+      const [newest] = shown;
+      if (newest === void 0 || shown.length < 2) continue;
+      for (const { list, position, branchOf, inPinned } of listed) {
+        if (!shown.some((threadId) => branchOf.has(threadId))) continue;
+        if (!branchOf.has(newest) && (inPinned || listedAnywhere.has(newest))) continue;
+        const drawable = shown.filter(
+          (threadId) => branchOf.has(threadId) || !inPinned && describable(threadId)
+        );
         placeChain(listKey(list), "top", drawable, branchOf, position);
       }
     }

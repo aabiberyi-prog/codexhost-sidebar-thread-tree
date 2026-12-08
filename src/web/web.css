@@ -217,6 +217,22 @@
 }
 
 /*
+ * A row drawn for a Thread Web shows nowhere in the list has none of Web's row buttons, which act
+ * on Web's own rows, so its time (data-cxh-time, from handoff-web.ts) stays where Web shows the
+ * buttons instead of the time: under the pointer or keyboard focus, and on a touch screen. It shows
+ * as its row does, so it never shows through a sidebar Web hides.
+ */
+[data-cxh-time] {
+  visibility: inherit !important;
+}
+
+@media (hover: none), (pointer: coarse) {
+  [data-cxh-time] {
+    display: block !important;
+  }
+}
+
+/*
  * Group chats in Recent (group-web.ts). A group's member Threads fold under the group's row: Web's
  * own row of a member is hidden, and while the group is collapsed a summary line under its row says
  * how many members it has and how many run or wait for the user. The line takes the look of the

@@ -44,13 +44,21 @@ import { createSidebarObserver } from "./sidebar-observer.js";
  * on the line shows them after it. Chains the user expands are remembered in this browser; opening
  * an older Thread, or a Thread in its tree, expands its chain for this window only.
  *
+ * A chain shows in the lists that show its newest Thread: the newest one Web lists, or that the
+ * Thread tree describes well enough to draw. When Web lists that one nowhere, each list that shows
+ * an older one shows the chain with the newest drawn. Every other list shows the chain's Threads
+ * as Web does. Pinned, whose Threads Web lists in Recent too, shows a chain only while it lists the
+ * newest Thread, and then only the Threads it lists: it never gets a drawn row, and a pinned Thread
+ * that handed its context off to another stays as it is there.
+ *
  * Web's rows are never moved. When the first Thread's own row is the topmost, it stays where it
  * is and the others follow inside its branch; otherwise the topmost branch shows the whole group
  * instead of its own content. A Thread whose row Web shows elsewhere in the list is hidden there
  * and mirrored in the group: the mirror is rebuilt whenever Web changes the row, and a press, a
  * secondary press or a press on one of its buttons goes to Web's own row. A Thread Web shows
  * nowhere in the list (for example beyond "Show more") gets a row drawn after Web's rows from
- * what codexhost's Thread tree says of it; selecting it opens that Thread.
+ * what codexhost's Thread tree says of it, with its own time and without Web's row buttons, which
+ * act on Web's own rows; selecting it opens that Thread.
  *
  * The Threads the newest one continues stand behind it: web.css sets their own rows' titles in
  * Web's tertiary label color and fades their agent icons, or on a row without one, as a Role
@@ -84,7 +92,21 @@ const ICON_MARK_ATTRIBUTE = "data-cxh-icon";
 const TITLE_PREFIXES = ["[data-group-prefix]", "[data-role-badge]"] as const;
 const TITLE_SELECTOR = "[data-session-title]";
 const SUMMARY_SELECTOR = "[data-thread-summary]";
+const IDENTITY_SLOT_SELECTOR = '[data-slot="sidebar.session.row.identity"]';
 const LEADING_SLOT_SELECTOR = '[data-slot="sidebar.session.row.leading"]';
+const TITLE_PREFIX_SLOT_SELECTOR = '[data-slot="sidebar.session.row.titlePrefix"]';
+/** Group member and Role parts that do not belong on a plain drawn row. */
+const NON_PLAIN_ROW_SELECTOR = "[data-group-prefix], [data-role-badge], [data-role-avatar]";
+const GROUP_ROOM_ATTRIBUTE = "data-group-room-id";
+/** Web's buttons at the end of a row, after its time; they act on Web's own row. */
+const ROW_ACTIONS_SELECTOR = "[data-row-actions]";
+/** On the time of a drawn row, which web.css keeps where Web shows its buttons instead. */
+const DRAWN_TIME_ATTRIBUTE = "data-cxh-time";
+/** On each row of a pinned Thread, in Pinned and in Recent alike. */
+const PINNED_ROW_ATTRIBUTE = "data-thread-pinned";
+/** Web's Pinned list, or what holds it; a codexhost that marks it marks it so. */
+const PINNED_LIST_SELECTOR = '[data-sidebar-pinned="true"]';
+const PINNED_MARK_SELECTOR = "[data-sidebar-pinned]";
 const SIDEBAR_REGION_SELECTOR = '[data-cx-region="sidebar"]';
 const GROUP_CLASS = "cxh-handoff";
 const UNIT_CLASS = "cxh-handoff-unit";
@@ -434,6 +456,30 @@ export function activateWebHandoffs(
     return lists;
   };
 
+  /**
+   * Which of `lists` are Pinned: inside the list Web marks so; on a codexhost that marks no list,
+   * each list whose rows are all a pinned Thread's.
+   */
+  const pinnedLists = (
+    lists: ReadonlyMap<Element, readonly { branch: HTMLElement }[]>,
+  ): Set<Element> => {
+    const scope = root.querySelector(SIDEBAR_REGION_SELECTOR) ?? root;
+    const marked = scope.querySelector(PINNED_MARK_SELECTOR) !== null;
+    const pinned = new Set<Element>();
+    for (const [list, entries] of lists) {
+      if (
+        marked
+          ? list.closest(PINNED_LIST_SELECTOR) !== null
+          : entries.every(
+              ({ branch }) =>
+                branch.querySelector(ROW_SELECTOR)?.getAttribute(PINNED_ROW_ATTRIBUTE) === "true",
+            )
+      )
+        pinned.add(list);
+    }
+    return pinned;
+  };
+
   const chineseLocale = (): boolean =>
     /^zh\b/iu.test(root.documentElement.lang || view.navigator.language || "");
 
@@ -447,18 +493,41 @@ export function activateWebHandoffs(
     return null;
   };
 
-  /** A plain top-level row of Web's to copy the look of a row from. */
+  /**
+   * Whether `row` is a plain Thread row with its own agent icon and no group or Role
+   * prefixes/avatars.
+   */
+  const isCleanTemplate = (row: HTMLElement): boolean =>
+    row.querySelector(ICON_SELECTOR) !== null &&
+    !row.hasAttribute(GROUP_ROOM_ATTRIBUTE) &&
+    row.querySelector(NON_PLAIN_ROW_SELECTOR) === null;
+
+  /**
+   * A plain top-level row of Web's to copy the look of a row from: neither open nor a parent,
+   * preferring an unpinned clean row, then a pinned clean row, then any other unselected
+   * unexpanded row, and finally any row as a fallback.
+   */
   const templateRow = (): HTMLElement | null => {
+    let pinned: HTMLElement | null = null;
+    let other: HTMLElement | null = null;
+    let fallbackClean: HTMLElement | null = null;
     let fallback: HTMLElement | null = null;
     for (const row of root.querySelectorAll<HTMLElement>(
       `${ROW_SELECTOR}[data-thread-depth="0"]`,
     )) {
       if (row.closest(MOUNT_SELECTOR) || !row.closest(BRANCH_SELECTOR)) continue;
+      const clean = isCleanTemplate(row);
+      if (clean) fallbackClean ??= row;
       fallback ??= row;
-      if (row.getAttribute("aria-selected") !== "true" && !row.hasAttribute("aria-expanded"))
-        return row;
+      if (row.getAttribute("aria-selected") === "true" || row.hasAttribute("aria-expanded")) continue;
+      if (clean) {
+        if (row.getAttribute(PINNED_ROW_ATTRIBUTE) !== "true") return row;
+        pinned ??= row;
+      } else {
+        other ??= row;
+      }
     }
-    return fallback;
+    return pinned ?? other ?? fallbackClean ?? fallback;
   };
 
   /** A row for a Thread Web shows nowhere in the list, in the look of Web's rows. */
@@ -482,6 +551,14 @@ export function activateWebHandoffs(
       holder = copy;
     }
     holder.append(template.cloneNode(true));
+    // Strip extension marks (data-cxh-*) and group room ids before mirrorOf strips data-cx-ext-*.
+    for (const element of [branch, ...branch.querySelectorAll("*")]) {
+      for (const name of [...element.getAttributeNames()]) {
+        if (name.startsWith("data-cxh-") || name === GROUP_ROOM_ATTRIBUTE) {
+          element.removeAttribute(name);
+        }
+      }
+    }
     const mirror = mirrorOf(branch);
     const row = mirror.querySelector<HTMLElement>(`[${MIRROR_KEY_ATTRIBUTE}]`);
     if (!row) return null;
@@ -491,29 +568,52 @@ export function activateWebHandoffs(
     row.removeAttribute("aria-expanded");
     for (const element of row.querySelectorAll(SUMMARY_SELECTOR)) element.remove();
     for (const element of row.querySelectorAll(LEADING_SLOT_SELECTOR)) element.replaceChildren();
+    for (const element of row.querySelectorAll(TITLE_PREFIX_SLOT_SELECTOR))
+      element.replaceChildren();
+    for (const element of mirror.querySelectorAll(NON_PLAIN_ROW_SELECTOR))
+      if (element !== row) element.remove();
     const icon = row.querySelector(ICON_SELECTOR);
-    const sample = sampledIcon(info.agent);
     const agent = info.agent ?? "codex";
+    const sample = sampledIcon(agent);
     let describedHarness: { name: string; icon?: string } | undefined;
     const describeAgent = () => (describedHarness ??= api.harnesses?.describe(agent));
+    const fillFallbackIcon = (target: Element): void => {
+      // The icon Web serves for the agent (`/harness-icons/<id>`), without its framing.
+      const described = describeAgent();
+      const name = described?.name ?? agent;
+      target.setAttribute("data-harness-id", agent);
+      target.setAttribute("role", "img");
+      target.setAttribute("aria-label", name);
+      target.setAttribute("title", name);
+      const image = root.createElement("img");
+      image.src =
+        described?.icon ??
+        new URL(`harness-icons/${encodeURIComponent(agent)}`, root.baseURI).href;
+      image.width = ICON_PX;
+      image.height = ICON_PX;
+      image.alt = "";
+      image.draggable = false;
+      target.replaceChildren(image);
+    };
     if (icon) {
       if (sample) icon.replaceWith(sample.cloneNode(true));
-      else {
-        // The icon Web serves for the agent (`/harness-icons/<id>`), without its framing.
-        const described = describeAgent();
-        const name = described?.name ?? agent;
-        icon.setAttribute("data-harness-id", agent);
-        icon.setAttribute("aria-label", name);
-        icon.setAttribute("title", name);
-        const image = root.createElement("img");
-        image.src =
-          described?.icon ??
-          new URL(`harness-icons/${encodeURIComponent(agent)}`, root.baseURI).href;
-        image.width = ICON_PX;
-        image.height = ICON_PX;
-        image.alt = "";
-        image.draggable = false;
-        icon.replaceChildren(image);
+      else fillFallbackIcon(icon);
+    } else {
+      const identity = row.querySelector(IDENTITY_SLOT_SELECTOR);
+      if (identity) {
+        if (sample) identity.replaceChildren(sample.cloneNode(true));
+        else {
+          const badge = root.createElement("span");
+          badge.style.display = "inline-flex";
+          badge.style.alignItems = "center";
+          badge.style.justifyContent = "center";
+          badge.style.width = `${String(ICON_PX)}px`;
+          badge.style.height = `${String(ICON_PX)}px`;
+          badge.style.flexShrink = "0";
+          badge.style.color = "inherit";
+          fillFallbackIcon(badge);
+          identity.replaceChildren(badge);
+        }
       }
     }
     const title = row.querySelector<HTMLElement>(TITLE_SELECTOR);
@@ -523,15 +623,29 @@ export function activateWebHandoffs(
         info.title ?? describeAgent()?.name ?? (agent === "codex" ? "Codex" : agent);
       titleText.textContent = fallbackTitle;
     }
-    // The trailing cell: the time first, then Web's row buttons, which act on Web's own row.
-    const trailing = title?.nextElementSibling;
-    const time = trailing?.firstElementChild;
-    if (trailing && time) {
-      for (const sibling of [...trailing.children]) if (sibling !== time) sibling.remove();
+    // The end of the row: the time first, then Web's row buttons, which act on Web's own row and so
+    // go. The time leads what holds the buttons; where Web marks no buttons, it leads what follows
+    // the title, and the rest of that goes with them.
+    const actions = row.querySelector(ROW_ACTIONS_SELECTOR);
+    const lead = actions?.parentElement?.firstElementChild;
+    let time = lead && lead !== actions ? lead : null;
+    if (!time) {
+      const trailing = title?.nextElementSibling;
+      time = trailing?.firstElementChild ?? null;
+      if (trailing && time)
+        for (const sibling of [...trailing.children]) if (sibling !== time) sibling.remove();
+    }
+    for (const element of row.querySelectorAll(ROW_ACTIONS_SELECTOR)) element.remove();
+    if (time) {
       time.removeAttribute("data-session-status");
+      time.setAttribute(DRAWN_TIME_ATTRIBUTE, "");
       time.textContent =
         info.updatedAt === undefined ? "" : webTimeLabel(info.updatedAt, now(), chineseLocale());
     }
+    // The row is neither pinned nor in Web's order, and dragging it would carry nothing of Web's.
+    row.removeAttribute(PINNED_ROW_ATTRIBUTE);
+    row.removeAttribute("data-thread-sortable");
+    row.setAttribute("draggable", "false");
     return mirror;
   };
 
@@ -966,6 +1080,13 @@ export function activateWebHandoffs(
     const info = (threadId: string): HandoffThreadInfo | undefined =>
       Object.hasOwn(handoffs.threads, threadId) ? handoffs.threads[threadId] : undefined;
     const corroborated = new Set(handoffs.corroborated);
+    /** Whether a row can be drawn for a Thread: it is not archived, and has a title or a witness. */
+    const describable = (threadId: string): boolean => {
+      const described = info(threadId);
+      return (
+        described?.archived !== true && (Boolean(described?.title) || corroborated.has(threadId))
+      );
+    };
     // The open Thread and the Threads it is shown under, which expand the chains they are older in.
     const opened = activeThreadId ?? openOnPage();
     const openWay = wayUpFrom(opened);
@@ -1092,7 +1213,8 @@ export function activateWebHandoffs(
       return group;
     };
 
-    for (const [list, entries] of lists) {
+    const pinned = pinnedLists(lists);
+    const listed = [...lists].map(([list, entries]) => {
       const position = new Map<string, number>();
       const branchOf = new Map<string, HTMLElement>();
       entries.forEach(({ branch, threadId }, index) => {
@@ -1100,17 +1222,26 @@ export function activateWebHandoffs(
         branchOf.set(threadId, branch);
         position.set(threadId, index);
       });
-      for (const chain of chains) {
-        if (!chain.some((threadId) => branchOf.has(threadId))) continue;
+      return { list, position, branchOf, inPinned: pinned.has(list) };
+    });
+    const listedAnywhere = new Set(listed.flatMap(({ branchOf }) => [...branchOf.keys()]));
+    for (const chain of chains) {
+      // The chain's Threads the sidebar can show, newest first: Web lists them, or they can be drawn.
+      const shown = chain.filter(
+        (threadId) => listedAnywhere.has(threadId) || describable(threadId),
+      );
+      const [newest] = shown;
+      if (newest === undefined || shown.length < 2) continue;
+      for (const { list, position, branchOf, inPinned } of listed) {
+        if (!shown.some((threadId) => branchOf.has(threadId))) continue;
+        // A list shows the chain where it lists the newest Thread; when no list does, where it
+        // lists an older one, the newest drawn. Pinned shows only what it lists, and only with the
+        // newest Thread among it.
+        if (!branchOf.has(newest) && (inPinned || listedAnywhere.has(newest))) continue;
         // A Thread Web shows nowhere in the list is drawn from what the Thread tree says of it.
-        const drawable = chain.filter((threadId) => {
-          if (branchOf.has(threadId)) return true;
-          const described = info(threadId);
-          return (
-            described?.archived !== true &&
-            (Boolean(described?.title) || corroborated.has(threadId))
-          );
-        });
+        const drawable = shown.filter(
+          (threadId) => branchOf.has(threadId) || (!inPinned && describable(threadId)),
+        );
         placeChain(listKey(list), "top", drawable, branchOf, position);
       }
     }
