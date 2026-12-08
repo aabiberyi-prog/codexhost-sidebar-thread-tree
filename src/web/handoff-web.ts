@@ -32,6 +32,7 @@ import {
 } from "./mirror.js";
 import { repaintsGuide } from "./path-web.js";
 import { createSidebarObserver } from "./sidebar-observer.js";
+import type { GroupHandoffBridge, GroupHandoffSlot } from "./group-web.js";
 
 /**
  * Context handoffs in codexhost Web's sidebar.
@@ -117,9 +118,13 @@ const SUMMARY_CLASS = "cxh-handoff-summary";
 const FOLD_ATTRIBUTE = "data-handoff-fold";
 /** On the own row of an older Thread's copy, which web.css sets behind. */
 const HANDED_OFF_ATTRIBUTE = "data-cxh-handed-off";
+/** Web's list indent property, extended on copies inside a group chat fold. */
+const WORKSPACE_INDENT_PROPERTY = "--dsh-workspace-indent";
+/** Where a group chat fold places its vertical guide stem, set by `group-web.ts`. */
+const GROUP_AXIS_PROPERTY = "--cxh-group-axis";
 /**
- * On the container of a chain among the children of one parent (`child`): its copies stand among
- * those children. path-web.ts finds the way to them by it.
+ * On the container of a chain among the children of one parent (`child`) or inside a group chat
+ * fold (`group`). path-web.ts finds the way to child chains by `child`.
  */
 const LEVEL_ATTRIBUTE = "data-cxh-level";
 /** On each unit of such a chain: the newest Thread's copy (`head`) or an older one's (`older`). */
@@ -178,12 +183,16 @@ interface Group {
   key: string;
   host: HTMLElement;
   mode: "root" | "virtual";
-  /** At the top of a list, or among the children of one parent. */
-  level: "top" | "child";
-  /** Among children: Web draws the parent's guides, and so the group draws its part of them. */
+  /** At the top of a list, among the children of one parent, or inside a group chat fold. */
+  level: "top" | "child" | "group";
+  /** Among children or inside a group fold: draws the parent/group guide beside its line and copies. */
   guides: boolean;
-  /** Among children: a child Web shows follows the host, so the parent's guide runs on. */
+  /** Among children or inside a group fold: another visible item follows the host, so the guide runs on. */
   followed: boolean;
+  /** Inside a group fold: the `.cxh-group-fold` container carrying `--cxh-group-axis`. */
+  foldContainer: HTMLElement | null;
+  /** Inside a group fold: the member's list indent (`calc(base + 24px)`), or null for padding fallback. */
+  indent: string | null;
   mount: WebExtensionMount;
   /** The rendered wrapper of each unit, by its Thread. */
   wrappers: Map<string, HTMLElement>;
@@ -202,6 +211,8 @@ export interface WebHandoffOptions {
    * leaves them to their handoff (group-web.ts).
    */
   onClaims?: (threadIds: ReadonlySet<string>) => void;
+  /** Shared bridge for chains whose newest Thread is a group member identified by room id. */
+  groupHandoffs?: GroupHandoffBridge;
 }
 
 /** The Thread of a Web row key such as `recent:<id>` or `session:<id>`. */
@@ -759,6 +770,7 @@ export function activateWebHandoffs(
     const group = groups.get(key);
     if (!group) return;
     groups.delete(key);
+    if (group.level === "group") group.host.style.removeProperty("--cxh-stem-end");
     group.mount.dispose();
   };
 
@@ -843,18 +855,57 @@ export function activateWebHandoffs(
     const box = layoutOffset(container);
     const headRow =
       group.mode === "root"
-        ? group.host.querySelector<HTMLElement>(ROW_SELECTOR)
+        ? group.level === "group"
+          ? (group.host.firstElementChild?.querySelector<HTMLElement>(`[${MIRROR_KEY_ATTRIBUTE}]`) ??
+            null)
+          : group.host.querySelector<HTMLElement>(ROW_SELECTOR)
         : container.querySelector<HTMLElement>(`.${UNIT_CLASS} [${MIRROR_KEY_ATTRIBUTE}]`);
     const start = headRow ? summaryStartOf(headRow) : null;
     if (start !== null) set(container, "--cxh-title-x", px(start - box.x));
-    setAttribute(container, GUIDES_ATTRIBUTE, group.level === "child" && group.guides ? "" : null);
     const headIcon = headRow ? iconOrRow(headRow) : null;
+    const iconMiddle = (icon: HTMLElement) =>
+      layoutOffset(icon).y + (icon.offsetHeight || ICON_PX) / 2;
+    const olderUnits = [...container.children].filter(
+      (child): child is HTMLElement =>
+        child instanceof view.HTMLElement && child.getAttribute(SIBLING_ATTRIBUTE) === "older",
+    );
+    if (group.level === "group") {
+      const axis = Number.parseFloat(
+        group.foldContainer?.style.getPropertyValue(GROUP_AXIS_PROPERTY) ?? "",
+      );
+      setAttribute(container, LEAD_ATTRIBUTE, null);
+      if (!group.guides || !headRow || !headIcon || !Number.isFinite(axis)) {
+        setAttribute(container, GUIDES_ATTRIBUTE, null);
+        set(group.host, "--cxh-stem-end", null);
+        return;
+      }
+      setAttribute(container, GUIDES_ATTRIBUTE, "");
+      const guideX = layoutOffset(group.host).x + axis - box.x;
+      set(container, "--cxh-guide-x", px(guideX));
+      let lastEnd: number | null = null;
+      olderUnits.forEach((unit, index) => {
+        const row = unit.querySelector<HTMLElement>(`[${MIRROR_KEY_ATTRIBUTE}]`);
+        const last = index === olderUnits.length - 1 && !group.followed;
+        if (row) {
+          const unitIcon = iconOrRow(row);
+          const midY = iconMiddle(unitIcon);
+          set(unit, "--cxh-icon-cy", px(midY - layoutOffset(unit).y));
+          set(unit, "--cxh-elbow-w", px(Math.max(4, layoutOffset(unitIcon).x - box.x - guideX - 3)));
+          if (last) lastEnd = midY - layoutOffset(group.host).y - 8;
+        }
+        setAttribute(unit, GUIDE_END_ATTRIBUTE, last ? "end" : null);
+      });
+      // A middle member's `.cxh-group-member::before` already draws one unbroken stem straight
+      // through its elbow to the next member. For the last member while expanded, extend that same
+      // single stem to the top of the last older copy's 8px elbow.
+      set(group.host, "--cxh-stem-end", lastEnd !== null ? px(Math.max(0, lastEnd)) : null);
+      return;
+    }
+    setAttribute(container, GUIDES_ATTRIBUTE, group.level === "child" && group.guides ? "" : null);
     if (group.level !== "child" || !group.guides || !headRow || !headIcon) {
       setAttribute(container, LEAD_ATTRIBUTE, null);
       return;
     }
-    const iconMiddle = (icon: HTMLElement) =>
-      layoutOffset(icon).y + (icon.offsetHeight || ICON_PX) / 2;
     const drawn = view.getComputedStyle(group.host, "::before");
     let guideX = Number.parseFloat(drawn.getPropertyValue("left"));
     let elbow = Number.parseFloat(drawn.getPropertyValue("width"));
@@ -873,10 +924,6 @@ export function activateWebHandoffs(
     set(container, "--cxh-guide-x", px(guideX));
     set(container, "--cxh-elbow-w", px(Math.max(4, elbow)));
     const leadTop = iconMiddle(headIcon) - box.y - ELBOW_LEAVES_PX;
-    const olderUnits = [...container.children].filter(
-      (child): child is HTMLElement =>
-        child instanceof view.HTMLElement && child.getAttribute(SIBLING_ATTRIBUTE) === "older",
-    );
     const first = olderUnits[0];
     const leadEnd = first
       ? layoutOffset(first).y - box.y
@@ -981,13 +1028,21 @@ export function activateWebHandoffs(
         }
       }
       wrapper.dataset.signature = signature;
+      // Inside a group chat fold, indent older copies to match the group's members.
+      if (group.level === "group") {
+        const branch = wrapper.firstElementChild;
+        if (branch instanceof view.HTMLElement) {
+          if (group.indent) branch.style.setProperty(WORKSPACE_INDENT_PROPERTY, group.indent);
+          else branch.style.removeProperty(WORKSPACE_INDENT_PROPERTY);
+        }
+      }
       // The copy's own row of an older Thread stands behind; the rows of its tree do not.
       const row = wrapper.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
       if (row) setAttribute(row, HANDED_OFF_ATTRIBUTE, unit.older ? "" : null);
       setAttribute(
         wrapper,
         SIBLING_ATTRIBUTE,
-        group.level === "child" ? (unit.older ? "older" : "head") : null,
+        group.level === "child" || group.level === "group" ? (unit.older ? "older" : "head") : null,
       );
       wrappers.push(wrapper);
       next.set(unit.threadId, wrapper);
@@ -1112,6 +1167,10 @@ export function activateWebHandoffs(
     const mirrored = new Set<HTMLElement>();
     const hosts = new Set<HTMLElement>();
     const holding = new Set<string>();
+    /** Newest Threads of chains hosted inside a group chat fold: left unclaimed for `group-web.ts`. */
+    const groupHostedHeads = new Set<string>();
+    /** Groups holding an open older Thread (or a Thread in its tree), so `group-web.ts` reveals them. */
+    const openInRooms = new Map<string, string>();
 
     /**
      * Shows a chain where its topmost member stands among `branchOf`'s branches: in the newest
@@ -1196,6 +1255,8 @@ export function activateWebHandoffs(
           level,
           guides: false,
           followed: false,
+          foldContainer: null,
+          indent: null,
           mount,
           wrappers: new Map(),
           units,
@@ -1211,6 +1272,97 @@ export function activateWebHandoffs(
       // Web may add its own children after the group; the group stays last in the branch.
       if (host.lastElementChild !== group.mount.container) host.append(group.mount.container);
       return group;
+    };
+
+    /**
+     * Tucks a chain whose newest Thread is an id-matched group member into its group chat fold:
+     * the newest Thread stays unclaimed so `group-web.ts` folds it normally, older Threads hide in
+     * Recent, and while the group is expanded the fold line and older Threads attach after that
+     * member's copy inside `.cxh-group-member`.
+     */
+    const placeGroupChain = (
+      list: Element,
+      slot: GroupHandoffSlot,
+      drawable: readonly string[],
+      branchOf: ReadonlyMap<string, HTMLElement>,
+    ): void => {
+      const [head, ...older] = drawable;
+      if (head === undefined || older.length === 0) return;
+      groupHostedHeads.add(head);
+      for (const threadId of older) {
+        const branch = branchOf.get(threadId);
+        if (branch) nextMarks.set(branch, "hidden");
+        holding.add(threadId);
+      }
+      const chainKey = handoffChainKey(drawable);
+      reveal(chainKey, older);
+      if (opened !== null && older.some((threadId) => openWay.has(threadId))) {
+        if (!openInRooms.has(slot.roomId)) openInRooms.set(slot.roomId, opened);
+      }
+      const host = slot.wrapper;
+      if (!host || !host.isConnected) return;
+      const groupKey = `group\u0000${listKey(list)}\u0000${slot.roomId}\u0000${head}`;
+      liveGroups.add(groupKey);
+      hosts.add(host);
+      const counts = { running: 0, pending: 0, unread: 0 };
+      for (const threadId of older) {
+        const state = stateOf(threadId, branchOf.get(threadId) ?? null);
+        if (state) counts[state] += 1;
+      }
+      const fold: GroupFold = {
+        chainKey,
+        expanded: isFoldExpanded(chainKey),
+        count: older.length,
+        ...counts,
+        children: busyBelow(older),
+        title: titleOf(head, branchOf.get(head) ?? null, info),
+      };
+      const units: Unit[] = (fold.expanded ? older : []).map((threadId) => ({
+        threadId,
+        native: branchOf.get(threadId) ?? null,
+        older: true,
+      }));
+      let group = groups.get(groupKey);
+      if (group && (group.host !== host || !group.mount.container.isConnected)) {
+        disposeGroup(groupKey);
+        group = undefined;
+      }
+      if (!group) {
+        // `host` (`.cxh-group-member`) is already inside our own mounted `.cxh-group-fold`; append
+        // a plain container here so we do not nest `data-cx-web-ext-mount`.
+        const container = root.createElement("div");
+        host.append(container);
+        const mount: WebExtensionMount = { container, dispose: () => container.remove() };
+        container.classList.add(GROUP_CLASS);
+        container.setAttribute("role", "group");
+        container.setAttribute("data-mode", "root");
+        container.setAttribute(LEVEL_ATTRIBUTE, "group");
+        wire(container);
+        group = {
+          key: groupKey,
+          host,
+          mode: "root",
+          level: "group",
+          guides: true,
+          followed: slot.followed,
+          foldContainer: slot.foldContainer,
+          indent: slot.indent,
+          mount,
+          wrappers: new Map(),
+          units,
+          foldLine: null,
+          fold,
+        };
+        groups.set(groupKey, group);
+      }
+      group.guides = true;
+      group.followed = slot.followed;
+      group.foldContainer = slot.foldContainer;
+      group.indent = slot.indent;
+      group.units = units;
+      group.fold = fold;
+      renderUnits(group, info, mirrored);
+      if (host.lastElementChild !== group.mount.container) host.append(group.mount.container);
     };
 
     const pinned = pinnedLists(lists);
@@ -1242,7 +1394,15 @@ export function activateWebHandoffs(
         const drawable = shown.filter(
           (threadId) => branchOf.has(threadId) || (!inPinned && describable(threadId)),
         );
-        placeChain(listKey(list), "top", drawable, branchOf, position);
+        const slot =
+          !inPinned && branchOf.has(newest)
+            ? options.groupHandoffs?.slot(list, newest)
+            : undefined;
+        if (slot) {
+          placeGroupChain(list, slot, drawable, branchOf);
+        } else {
+          placeChain(listKey(list), "top", drawable, branchOf, position);
+        }
       }
     }
 
@@ -1323,7 +1483,9 @@ export function activateWebHandoffs(
       observedHosts.add(host);
     }
     for (const group of groups.values()) measure(group);
+    for (const head of groupHostedHeads) holding.delete(head);
     tellClaims(holding);
+    options.groupHandoffs?.publishOpens(openInRooms);
   };
 
   const scheduleApply = (): void => {
@@ -1455,12 +1617,14 @@ export function activateWebHandoffs(
       if (!api.signal.aborted) console.warn("codexhost did not tell the open Thread", error);
     }
   }
+  const stopGroupSlots = options.groupHandoffs?.subscribeSlots(scheduleApply);
   // Drawn rows show a relative time; a pass a minute keeps it current.
   const timer = view.setInterval(scheduleApply, 60_000);
 
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
+    stopGroupSlots?.();
     stopWatching();
     stopThreadLinks();
     stopSession?.();
@@ -1478,6 +1642,7 @@ export function activateWebHandoffs(
     marks.clear();
     guideEnds.clear();
     tellClaims(new Set());
+    options.groupHandoffs?.publishOpens(new Map());
   };
   api.track(dispose);
   return dispose;

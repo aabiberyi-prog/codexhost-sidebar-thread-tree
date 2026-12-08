@@ -18,7 +18,9 @@ import {
   foldGroupMembersOf,
   type WebGroupOptions,
 } from "../src/web/group-web.js";
+import { WEB_HANDOFF_FOLDS_KEY } from "../src/web/handoff-web.js";
 import { activate } from "../src/web/index.js";
+import { THREAD_LINKS_EVENT, type ThreadLinksV1 } from "../src/thread-links.js";
 
 /**
  * Group chats in codexhost Web's sidebar (group-web.ts): the member Threads of a group fold under
@@ -1378,5 +1380,907 @@ describe("the setting that folds group chat members", () => {
     await settle();
     again.abort();
     expect(() => again.stop()).not.toThrow();
+  });
+});
+
+describe("group seat handoffs on Web", () => {
+  /** The selector of web.css's rule that dims an older handed-off Thread's title. */
+  function olderTitleSelector(): string {
+    const css = WEB_CSS.replace(/\/\*[\s\S]*?\*\//gu, "");
+    const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/gu)].filter(
+      ([, selector = "", body = ""]) =>
+        selector.includes("[data-cxh-handed-off]") && body.includes("--dsw-alias-label-tertiary"),
+    );
+    expect(rules).toHaveLength(1);
+    return must(rules[0]?.[1], "older title rule").replace(/\s+/gu, " ").trim();
+  }
+
+  /** The selector of web.css's rule that dims an older handed-off Thread's icon. */
+  function olderIconSelector(): string {
+    const css = WEB_CSS.replace(/\/\*[\s\S]*?\*\//gu, "");
+    const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/gu)].filter(
+      ([, selector = "", body = ""]) =>
+        selector.includes("[data-cxh-handed-off]") && /opacity:\s*0\.45/u.test(body),
+    );
+    expect(rules).toHaveLength(1);
+    return must(rules[0]?.[1], "older icon rule").replace(/\s+/gu, " ").trim();
+  }
+
+  function fullWebApi(
+    initial: ThreadTreeSnapshot,
+    options: {
+      settings?: Record<string, unknown>;
+      read?: () => Promise<Record<string, unknown>>;
+      open?: string | null;
+    } = {},
+  ) {
+    const abort = new AbortController();
+    const disposers: Array<() => void> = [];
+    const treeListeners = new Set<(tree: ThreadTreeSnapshot) => void>();
+    const sessionListeners = new Set<(session: { id: string } | null) => void>();
+    const storageListeners = new Set<(values: Record<string, unknown>) => void>();
+    let values = { ...(options.settings ?? {}) };
+    let active = options.open ?? null;
+    const openThread = vi.fn(async (_threadId: string): Promise<void> => undefined);
+    const api: WebExtensionApi = {
+      id: ID,
+      apiVersion: 1,
+      signal: abort.signal,
+      dom: {
+        mount(target, position = "append") {
+          if (typeof target === "string") return undefined;
+          const container = document.createElement("div");
+          container.setAttribute(MOUNT, ID);
+          target[position](container);
+          return { container, dispose: () => container.remove() };
+        },
+        mark: (target, name) => target.setAttribute(`${MARK}${name}`, ""),
+        unmark: (target, name) => target.removeAttribute(`${MARK}${name}`),
+      },
+      track: (dispose) => {
+        disposers.push(() => void dispose());
+      },
+      threads: {
+        watchTree(callback) {
+          treeListeners.add(callback);
+          setTimeout(() => callback(initial), 0);
+          return () => {
+            treeListeners.delete(callback);
+          };
+        },
+      },
+      navigate: { openThread },
+      harnesses: { describe: () => undefined },
+    };
+    if (options.open !== undefined) {
+      Object.assign(api, {
+        session: {
+          getActive: () => (active === null ? null : { id: active, title: "", running: false }),
+          onChange(listener: (session: { id: string } | null) => void) {
+            sessionListeners.add(listener);
+            return () => {
+              sessionListeners.delete(listener);
+            };
+          },
+        },
+      });
+    }
+    if (options.settings !== undefined) {
+      Object.assign(api, {
+        storage: {
+          get: options.read ?? (async () => ({ ...values })),
+          set: async (next: Record<string, unknown>) => (values = { ...values, ...next }),
+          onChange(listener: (values: Record<string, unknown>) => void) {
+            storageListeners.add(listener);
+            return () => {
+              storageListeners.delete(listener);
+            };
+          },
+        },
+      });
+    }
+    const stop = activate(api);
+    cleanups.push(() => {
+      stop();
+      abort.abort();
+      for (const dispose of disposers) dispose();
+    });
+    return {
+      api,
+      stop,
+      openThread,
+      push(next: ThreadTreeSnapshot) {
+        for (const listener of [...treeListeners]) listener(next);
+      },
+      open(threadId: string | null) {
+        active = threadId;
+        for (const listener of [...sessionListeners])
+          listener(threadId === null ? null : { id: threadId });
+      },
+      save(next: Record<string, unknown>) {
+        values = { ...values, ...next };
+        for (const listener of [...storageListeners]) listener({ ...values });
+      },
+    };
+  }
+
+  function makeTree(
+    nodes: Record<
+      string,
+      {
+        harnessId?: string;
+        title?: string;
+        status?: "running" | "waiting" | "idle" | "unknown";
+        archived?: boolean;
+        updatedAtMs?: number;
+      }
+    >,
+    handoffs: Record<string, { sourceThreadId: string; createdAtMs: number }>,
+    parents: Record<string, string> = {},
+  ): ThreadTreeSnapshot {
+    return threadTreeSnapshotSchema.parse({
+      revision: 1,
+      parents,
+      handoffs,
+      nodes: Object.fromEntries(
+        Object.entries(nodes).map(([id, node]) => [
+          id,
+          { harnessId: "codex", status: "idle", archived: false, ...node },
+        ]),
+      ),
+      truncated: false,
+    });
+  }
+
+  /**
+   * Recent in codexhost 0.38.0 structure: group row `recent-group:<roomId>`, members carrying
+   * `[data-group-prefix][data-group-room-id]` and `[data-role-badge]`, plus plain replaced Threads.
+   */
+  function seatSidebar(
+    overrides: {
+      replaced?: readonly Thread[];
+      members?: readonly Thread[];
+      includeRoom?: boolean;
+      extraRecent?: readonly Entry[];
+    } = {},
+  ) {
+    const members = overrides.members ?? [
+      { id: "m-1", group: DEV.name, groupId: DEV.id, role: "排版员", title: "梳理布局" },
+      { id: "m-2", group: DEV.name, groupId: DEV.id, role: "配色员", title: "核对配色（接续）" },
+      { id: "m-3", group: DEV.name, groupId: DEV.id, role: "记录员", title: "整理记录" },
+    ];
+    const replaced = overrides.replaced ?? [{ id: "old-a", title: "核对配色" }];
+    const recent: Entry[] = [
+      ...(overrides.includeRoom === false ? [] : [{ room: DEV }]),
+      ...members.map((thread) => ({ thread })),
+      ...replaced.map((thread) => ({ thread })),
+      ...(overrides.extraRecent ?? [{ thread: { id: "plain-1", title: "日常任务" } }]),
+    ];
+    return webSidebar({
+      recent,
+      section: [{ ...DEV, count: String(members.length) }],
+    });
+  }
+
+  it("folds a handed-off member into its group and hides the replaced Thread while collapsed", async () => {
+    const page = seatSidebar();
+    fullWebApi(
+      makeTree(
+        {
+          "m-1": { title: "梳理布局" },
+          "m-2": { title: "核对配色（接续）" },
+          "m-3": { title: "整理记录" },
+          "old-a": { title: "核对配色", status: "running" },
+          "plain-1": { title: "日常任务" },
+        },
+        { "m-2": { sourceThreadId: "old-a", createdAtMs: 10 } },
+      ),
+    );
+    await settle();
+
+    // No top-level handoff group; the new member folds into the group and the replaced Thread hides.
+    expect(page.branchOf("m-2").querySelector(".cxh-handoff")).toBeNull();
+    expect(page.branchOf("old-a").querySelector(".cxh-handoff")).toBeNull();
+    expect(page.list.querySelector(":scope > [data-thread-branch] > .cxh-handoff")).toBeNull();
+    expect(folded(page.branchOf("m-2"))).toBe(true);
+    expect(page.branchOf("old-a").hasAttribute(`${MARK}hidden`)).toBe(true);
+    // Group summary counts only active members (m-1, m-2, m-3), never the replaced Thread or its state.
+    expect(summaryOf(page.itemOf(DEV.id))?.textContent).toBe("3 个成员会话");
+    expect(page.itemOf(DEV.id).querySelector("[data-handoff-fold]")).toBeNull();
+  });
+
+  it("places the handed-off line after the member copy on group expand, and dims the replaced copy without a role badge", async () => {
+    const page = seatSidebar();
+    fullWebApi(
+      makeTree(
+        {
+          "m-1": { title: "梳理布局" },
+          "m-2": { title: "核对配色（接续）" },
+          "m-3": { title: "整理记录" },
+          "old-a": { title: "核对配色" },
+          "old-child": { title: "子检查", status: "running" },
+          "plain-1": { title: "日常任务" },
+        },
+        { "m-2": { sourceThreadId: "old-a", createdAtMs: 10 } },
+        { "old-child": "old-a" },
+      ),
+    );
+    await settle();
+
+    // Expand the group chat.
+    must(summaryOf(page.itemOf(DEV.id)), "group summary").click();
+    await settle();
+
+    const members = [...page.itemOf(DEV.id).querySelectorAll<HTMLElement>(".cxh-group-member")];
+    expect(members.map((item) => item.dataset.thread)).toEqual(["m-1", "m-2", "m-3"]);
+    const m2Wrapper = must(members[1], "m-2 wrapper");
+    // Member B stays in place with its role badge, followed by the handed-off summary line.
+    const m2Copy = must(
+      m2Wrapper.querySelector<HTMLElement>('[data-cxh-row-key="recent:m-2"]'),
+      "m-2 copy",
+    );
+    expect(m2Copy.querySelector("[data-role-badge]")?.textContent).toBe("配色员");
+    expect(m2Copy.querySelector("[data-group-prefix]")).toBeNull();
+
+    const foldButton = must(
+      m2Wrapper.querySelector<HTMLButtonElement>('[data-handoff-fold="old-a"]'),
+      "handed-off line",
+    );
+    expect(foldButton.getAttribute("aria-expanded")).toBe("false");
+    expect(foldButton.textContent).toBe("1 个已转接会话 · 子会话 1 运行中");
+    expect(foldButton.getAttribute("aria-label")).toBe(
+      "核对配色（接续），1 个已转接会话 · 子会话 1 运行中，展开",
+    );
+    expect(m2Wrapper.querySelector('[data-cxh-row-key="recent:old-a"]')).toBeNull();
+
+    // Expand the handed-off line: replaced Thread A shows dimmed below, with no role badge.
+    foldButton.click();
+    await settle();
+    expect(foldButton.getAttribute("aria-expanded")).toBe("true");
+    expect(foldButton.textContent).toBe("收起已转接会话");
+    expect(JSON.parse(localStorage.getItem(WEB_HANDOFF_FOLDS_KEY) ?? "null")).toEqual(["old-a"]);
+
+    const oldCopy = must(
+      m2Wrapper.querySelector<HTMLElement>('[data-cxh-row-key="recent:old-a"]'),
+      "old-a copy",
+    );
+    expect(oldCopy.querySelector("[data-role-badge]")).toBeNull();
+    expect(oldCopy.hasAttribute("data-cxh-handed-off")).toBe(true);
+    expect(
+      must(oldCopy.querySelector("[data-session-title]"), "old-a title").matches(
+        olderTitleSelector(),
+      ),
+    ).toBe(true);
+    expect(
+      must(oldCopy.querySelector("[data-harness-id]"), "old-a icon").matches(olderIconSelector()),
+    ).toBe(true);
+    // Indented to match the group members.
+    const oldBranch = must(oldCopy.closest<HTMLElement>("[data-thread-branch]"), "old-a branch");
+    expect(oldBranch.style.getPropertyValue("--dsh-workspace-indent")).toBe("calc(0px + 24px)");
+
+    // Hovering old-a brings it back from dimmed.
+    pointAt(must(oldCopy.querySelector("[data-session-title]"), "old-a title"));
+    expect(
+      must(oldCopy.querySelector("[data-session-title]"), "old-a title").matches(
+        olderTitleSelector(),
+      ),
+    ).toBe(false);
+    pointAt(document.body, "mouseout");
+
+    // Clicking old-a forwards to old-a's native row, never to m-2 or the group row.
+    const clicks: string[] = [];
+    page.rowOf("old-a").addEventListener("click", () => clicks.push("old-a"));
+    page.rowOf("m-2").addEventListener("click", () => clicks.push("m-2"));
+    page.groupRowOf(DEV.id).addEventListener("click", () => clicks.push("group"));
+    must(oldCopy.querySelector<HTMLElement>(".titleText"), "old-a titleText").click();
+    expect(clicks).toEqual(["old-a"]);
+  });
+
+  it("handles a longer chain [C, B, A] where C is the current member: '2 个已转接会话'", async () => {
+    const page = seatSidebar({
+      members: [
+        { id: "m-1", group: DEV.name, groupId: DEV.id, role: "排版员", title: "梳理布局" },
+        { id: "seat-c", group: DEV.name, groupId: DEV.id, role: "配色员", title: "核对配色（三）" },
+      ],
+      replaced: [
+        { id: "seat-b", title: "核对配色（二）" },
+        { id: "seat-a", title: "核对配色（一）" },
+      ],
+    });
+    fullWebApi(
+      makeTree(
+        {
+          "m-1": { title: "梳理布局" },
+          "seat-c": { title: "核对配色（三）" },
+          "seat-b": { title: "核对配色（二）" },
+          "seat-a": { title: "核对配色（一）" },
+          "plain-1": { title: "日常任务" },
+        },
+        {
+          "seat-c": { sourceThreadId: "seat-b", createdAtMs: 20 },
+          "seat-b": { sourceThreadId: "seat-a", createdAtMs: 10 },
+        },
+      ),
+    );
+    await settle();
+
+    expect(summaryOf(page.itemOf(DEV.id))?.textContent).toBe("2 个成员会话");
+    expect(folded(page.branchOf("seat-c"))).toBe(true);
+    expect(page.branchOf("seat-b").hasAttribute(`${MARK}hidden`)).toBe(true);
+    expect(page.branchOf("seat-a").hasAttribute(`${MARK}hidden`)).toBe(true);
+
+    must(summaryOf(page.itemOf(DEV.id)), "group summary").click();
+    await settle();
+    const foldButton = must(
+      page.itemOf(DEV.id).querySelector<HTMLButtonElement>('[data-handoff-fold="seat-a"]'),
+      "fold button",
+    );
+    expect(foldButton.textContent).toBe("2 个已转接会话");
+    foldButton.click();
+    await settle();
+    expect(
+      [...page.itemOf(DEV.id).querySelectorAll(".cxh-handoff-unit [data-cxh-row-key]")].map((row) =>
+        row.getAttribute("data-cxh-row-key"),
+      ),
+    ).toEqual(["recent:seat-b", "recent:seat-a"]);
+  });
+
+  it("also folds chains reported through codexhost:thread-links into the member's group", async () => {
+    const page = seatSidebar();
+    fullWebApi(
+      makeTree(
+        {
+          "m-1": { title: "梳理布局" },
+          "m-2": { title: "核对配色（接续）" },
+          "m-3": { title: "整理记录" },
+          "old-a": { title: "核对配色" },
+          "plain-1": { title: "日常任务" },
+        },
+        {},
+      ),
+    );
+    await settle();
+
+    const snapshot: ThreadLinksV1 = {
+      version: 1,
+      provider: "example-plugin",
+      kind: "handoff",
+      links: [{ source: "old-a", target: "m-2", createdAtMs: 100 }],
+      endpoints: {
+        "old-a": { status: "idle", harnessId: "codex", title: "核对配色" },
+        "m-2": { status: "idle", harnessId: "claude-code", title: "核对配色（接续）" },
+      },
+    };
+    document.dispatchEvent(new CustomEvent(THREAD_LINKS_EVENT, { detail: snapshot }));
+    await settle();
+
+    expect(folded(page.branchOf("m-2"))).toBe(true);
+    expect(page.branchOf("old-a").hasAttribute(`${MARK}hidden`)).toBe(true);
+    expect(summaryOf(page.itemOf(DEV.id))?.textContent).toBe("3 个成员会话");
+
+    must(summaryOf(page.itemOf(DEV.id)), "group summary").click();
+    await settle();
+    expect(
+      page.itemOf(DEV.id).querySelector('[data-handoff-fold="old-a"]')?.textContent,
+    ).toBe("1 个已转接会话");
+  });
+
+  it("keeps 0.6.2 top-level behavior when newest is not a member, group folding is off, prefix lacks room id, or room has no row", async () => {
+    // 1. Newest is not a member (plain-new continues plain-old).
+    let page = seatSidebar({
+      extraRecent: [
+        { thread: { id: "plain-new", title: "新会话" } },
+        { thread: { id: "plain-old", title: "旧会话" } },
+      ],
+    });
+    fullWebApi(
+      makeTree(
+        {
+          "m-1": {},
+          "m-2": {},
+          "m-3": {},
+          "old-a": {},
+          "plain-new": { title: "新会话" },
+          "plain-old": { title: "旧会话" },
+        },
+        { "plain-new": { sourceThreadId: "plain-old", createdAtMs: 10 } },
+      ),
+    );
+    await settle();
+    expect(page.branchOf("plain-new").querySelector('[data-handoff-fold="plain-old"]')).not.toBeNull();
+    expect(page.branchOf("plain-old").hasAttribute(`${MARK}hidden`)).toBe(true);
+    for (const stop of cleanups.splice(0)) stop();
+    document.body.replaceChildren();
+
+    // 2. Group folding is turned off.
+    page = seatSidebar();
+    fullWebApi(
+      makeTree(
+        { "m-1": {}, "m-2": {}, "m-3": {}, "old-a": {}, "plain-1": {} },
+        { "m-2": { sourceThreadId: "old-a", createdAtMs: 10 } },
+      ),
+      { settings: { [FOLD_GROUP_MEMBERS_SETTING]: false } },
+    );
+    await settle();
+    expect(page.branchOf("m-2").querySelector('[data-handoff-fold="old-a"]')).not.toBeNull();
+    expect(folded(page.branchOf("m-2"))).toBe(false);
+    expect(page.itemOf(DEV.id).querySelector(".cxh-group-fold")).toBeNull();
+    for (const stop of cleanups.splice(0)) stop();
+    document.body.replaceChildren();
+
+    // 3. Older codexhost without data-group-room-id on the member's prefix.
+    page = seatSidebar({
+      members: [
+        { id: "m-1", group: DEV.name, role: "排版员" },
+        { id: "m-2", group: DEV.name, role: "配色员" },
+      ],
+    });
+    fullWebApi(
+      makeTree(
+        { "m-1": {}, "m-2": {}, "old-a": {}, "plain-1": {} },
+        { "m-2": { sourceThreadId: "old-a", createdAtMs: 10 } },
+      ),
+    );
+    await settle();
+    expect(page.branchOf("m-2").querySelector('[data-handoff-fold="old-a"]')).not.toBeNull();
+    expect(folded(page.branchOf("m-2"))).toBe(false);
+    for (const stop of cleanups.splice(0)) stop();
+    document.body.replaceChildren();
+
+    // 4. Group row does not exist in the same list.
+    page = seatSidebar({ includeRoom: false });
+    fullWebApi(
+      makeTree(
+        { "m-1": {}, "m-2": {}, "m-3": {}, "old-a": {}, "plain-1": {} },
+        { "m-2": { sourceThreadId: "old-a", createdAtMs: 10 } },
+      ),
+    );
+    await settle();
+    expect(page.branchOf("m-2").querySelector('[data-handoff-fold="old-a"]')).not.toBeNull();
+    expect(folded(page.branchOf("m-2"))).toBe(false);
+  });
+
+  it("keeps 0.6.2 behavior for hidden-member groups where the newest member is listed in no list", async () => {
+    const page = webSidebar({
+      recent: [
+        { room: DEV },
+        { thread: { id: "old-a", title: "核对配色" } },
+        { thread: { id: "plain-1", title: "日常任务" } },
+      ],
+      section: [{ ...DEV, count: "3" }],
+    });
+    fullWebApi(
+      makeTree(
+        {
+          "hidden-b": { harnessId: "codex", title: "核对配色（接续）" },
+          "old-a": { harnessId: "codex", title: "核对配色" },
+          "plain-1": { title: "日常任务" },
+        },
+        { "hidden-b": { sourceThreadId: "old-a", createdAtMs: 10 } },
+      ),
+    );
+    await settle();
+
+    // Drawn at old-a's position in Recent, with no group fold on the room row.
+    expect(page.branchOf("old-a").hasAttribute(`${MARK}anchor`)).toBe(true);
+    expect(
+      page.branchOf("old-a").querySelector('[data-cxh-row-key="handoff:hidden-b"]'),
+    ).not.toBeNull();
+    expect(
+      page.branchOf("old-a").querySelector('[data-handoff-fold="old-a"]')?.textContent,
+    ).toBe("1 个已转接会话");
+    expect(page.itemOf(DEV.id).querySelector(".cxh-group-fold")).toBeNull();
+  });
+
+  it("auto-expands both the group and the handoff chain for the current window when opening A", async () => {
+    const page = seatSidebar();
+    const host = fullWebApi(
+      makeTree(
+        {
+          "m-1": { title: "梳理布局" },
+          "m-2": { title: "核对配色（接续）" },
+          "m-3": { title: "整理记录" },
+          "old-a": { title: "核对配色" },
+          "plain-1": { title: "日常任务" },
+        },
+        { "m-2": { sourceThreadId: "old-a", createdAtMs: 10 } },
+      ),
+      { open: null },
+    );
+    await settle();
+
+    expect(page.itemOf(DEV.id).querySelector(".cxh-group-fold")?.getAttribute("data-expanded")).toBe(
+      "false",
+    );
+
+    // Open replaced Thread A (both session API and Web's aria-current mark).
+    page.rowOf("old-a").setAttribute("aria-current", "page");
+    page.rowOf("old-a").setAttribute("aria-selected", "true");
+    host.open("old-a");
+    await settle();
+
+    expect(page.itemOf(DEV.id).querySelector(".cxh-group-fold")?.getAttribute("data-expanded")).toBe(
+      "true",
+    );
+    const foldButton = must(
+      page.itemOf(DEV.id).querySelector<HTMLButtonElement>('[data-handoff-fold="old-a"]'),
+      "fold button",
+    );
+    expect(foldButton.getAttribute("aria-expanded")).toBe("true");
+    const oldCopy = must(
+      page.itemOf(DEV.id).querySelector<HTMLElement>('[data-cxh-row-key="recent:old-a"]'),
+      "old-a copy",
+    );
+    expect(oldCopy.getAttribute("aria-current")).toBe("page");
+    // Open Thread is not dimmed.
+    expect(
+      must(oldCopy.querySelector("[data-session-title]"), "old-a title").matches(
+        olderTitleSelector(),
+      ),
+    ).toBe(false);
+    // Auto-reveal is for this window only: nothing written to localStorage.
+    expect(localStorage.getItem(GROUP_FOLDS_KEY)).toBeNull();
+    expect(localStorage.getItem(WEB_HANDOFF_FOLDS_KEY)).toBeNull();
+  });
+
+  it("restores 0.6.2 top-level handoff with no leftover group marks or mounts when foldGroupMembers is turned off", async () => {
+    const page = seatSidebar();
+    const { save, stop } = fullWebApi(
+      makeTree(
+        {
+          "m-1": { title: "梳理布局" },
+          "m-2": { title: "核对配色（接续）" },
+          "m-3": { title: "整理记录" },
+          "old-a": { title: "核对配色" },
+          "plain-1": { title: "日常任务" },
+        },
+        { "m-2": { sourceThreadId: "old-a", createdAtMs: 10 } },
+      ),
+      { settings: { [FOLD_GROUP_MEMBERS_SETTING]: true } },
+    );
+    await settle();
+
+    // Expand both the group and the handoff line inside it.
+    must(summaryOf(page.itemOf(DEV.id)), "group summary").click();
+    await settle();
+    must(
+      page.itemOf(DEV.id).querySelector<HTMLButtonElement>('[data-handoff-fold="old-a"]'),
+      "fold button",
+    ).click();
+    await settle();
+    expect(
+      page.itemOf(DEV.id).querySelector('[data-cxh-row-key="recent:old-a"]'),
+    ).not.toBeNull();
+
+    // Turn foldGroupMembers off: restores 0.6.2 top-level handoff with zero group marks or mounts.
+    save({ [FOLD_GROUP_MEMBERS_SETTING]: false });
+    await settle();
+
+    expect(page.itemOf(DEV.id).querySelector(`[${MOUNT}]`)).toBeNull();
+    expect(
+      [...page.region.querySelectorAll("*")].flatMap((node) =>
+        node
+          .getAttributeNames()
+          .filter(
+            (name) =>
+              name === `${MARK}group` ||
+              name === `${MARK}group-avatars` ||
+              name === `${MARK}grouped`,
+          ),
+      ),
+    ).toEqual([]);
+    // Handoff group returns to top level on m-2's branch, still expanded via shared chainKey.
+    expect(page.branchOf("m-2").querySelector('[data-handoff-fold="old-a"]')).not.toBeNull();
+    expect(
+      page.branchOf("m-2").querySelector('[data-cxh-row-key="recent:old-a"]'),
+    ).not.toBeNull();
+    expect(page.branchOf("old-a").hasAttribute(`${MARK}hidden`)).toBe(true);
+
+    // Stopping the plugin removes everything completely.
+    stop();
+    expect(leftovers()).toEqual([]);
+  });
+
+  it("folds a single-member group without deadlock even when settings resolve asynchronously", async () => {
+    const answers: Array<(values: Record<string, unknown>) => void> = [];
+    const page = seatSidebar({
+      members: [{ id: "m-only", group: DEV.name, groupId: DEV.id, role: "配色员", title: "唯一成员" }],
+      replaced: [{ id: "old-a", title: "旧成员" }],
+    });
+    fullWebApi(
+      makeTree(
+        { "m-only": { title: "唯一成员" }, "old-a": { title: "旧成员" }, "plain-1": {} },
+        { "m-only": { sourceThreadId: "old-a", createdAtMs: 10 } },
+      ),
+      {
+        settings: {},
+        read: () =>
+          new Promise((resolve) => {
+            answers.push(resolve);
+          }),
+      },
+    );
+    await settle();
+    // Before settings resolve, handoff starts at top level.
+    expect(page.branchOf("m-only").querySelector('[data-handoff-fold="old-a"]')).not.toBeNull();
+
+    // Once settings resolve with foldGroupMembers enabled, m-only moves into the group cleanly.
+    for (const resolve of answers) resolve({ [FOLD_GROUP_MEMBERS_SETTING]: true });
+    await settle();
+    expect(folded(page.branchOf("m-only"))).toBe(true);
+    expect(page.branchOf("m-only").querySelector(".cxh-handoff")).toBeNull();
+    expect(page.branchOf("old-a").hasAttribute(`${MARK}hidden`)).toBe(true);
+    expect(summaryOf(page.itemOf(DEV.id))?.textContent).toBe("1 个成员会话");
+  });
+
+  it("keeps the handoff attached when Web updates the member's native row while expanded", async () => {
+    const page = seatSidebar();
+    fullWebApi(
+      makeTree(
+        {
+          "m-1": { title: "梳理布局" },
+          "m-2": { title: "核对配色（接续）" },
+          "m-3": { title: "整理记录" },
+          "old-a": { title: "核对配色" },
+          "plain-1": { title: "日常任务" },
+        },
+        { "m-2": { sourceThreadId: "old-a", createdAtMs: 10 } },
+      ),
+    );
+    await settle();
+    must(summaryOf(page.itemOf(DEV.id)), "group summary").click();
+    await settle();
+
+    const foldBefore = must(
+      page.itemOf(DEV.id).querySelector<HTMLElement>(".cxh-handoff"),
+      "handoff container",
+    );
+    must(page.rowOf("m-2").querySelector(".titleText"), "m-2 title").textContent = "核对配色（已更新）";
+    await settle();
+
+    const foldAfter = must(
+      page.itemOf(DEV.id).querySelector<HTMLElement>(".cxh-handoff"),
+      "handoff container after update",
+    );
+    expect(foldAfter).toBe(foldBefore);
+    expect(
+      page.itemOf(DEV.id).querySelector('[data-cxh-row-key="recent:m-2"] .titleText')?.textContent,
+    ).toBe("核对配色（已更新）");
+    expect(
+      foldAfter.querySelector('[data-handoff-fold="old-a"]')?.getAttribute("aria-label"),
+    ).toBe("核对配色（已更新），1 个已转接会话，展开");
+  });
+
+  it("measures the group guide beside the handed-off line and older copies for middle and last members", async () => {
+    const layoutFor = (list: HTMLElement) => {
+      type Box = { top: number; left: number; width: number; height: number; parent: HTMLElement | null };
+      const box = (el: HTMLElement): Box => {
+        const parent = el.parentElement;
+        if (el === list) return { top: 100, left: 12, width: 260, height: 800, parent: null };
+        if (!list.contains(el)) return { top: 0, left: 0, width: 0, height: 0, parent: null };
+        if (el.classList.contains("groupTitle")) return { top: 6, left: 48, width: 120, height: 20, parent };
+        if (el.parentElement?.classList.contains("stack"))
+          return { top: 6, left: 8, width: 20, height: 20, parent };
+        if (el.classList.contains("avatarSlot")) return { top: 0, left: 0, width: 40, height: 32, parent };
+        if (el.classList.contains("cxh-group-fold")) return { top: 34, left: 0, width: 260, height: 200, parent };
+        if (el.classList.contains("cxh-group-member")) {
+          const index = parent ? [...parent.children].indexOf(el) : 0;
+          return { top: 34 * index, left: 0, width: 260, height: 32, parent };
+        }
+        if (el.classList.contains("cxh-handoff")) {
+          const units = el.querySelectorAll(".cxh-handoff-unit").length;
+          return { top: 34, left: 0, width: 260, height: 24 + 34 * units, parent };
+        }
+        if (el.classList.contains("cxh-handoff-fold")) return { top: 0, left: 0, width: 260, height: 24, parent };
+        if (el.classList.contains("cxh-handoff-unit")) {
+          const index = [...(parent?.querySelectorAll(".cxh-handoff-unit") ?? [])].indexOf(el);
+          return { top: 26 + 34 * index, left: 0, width: 260, height: 32, parent };
+        }
+        if (el.hasAttribute("data-role-avatar")) return { top: 5, left: 28, width: 22, height: 22, parent };
+        if (el.hasAttribute("data-role-badge")) return { top: 8, left: 54, width: 48, height: 16, parent };
+        if (el.hasAttribute("data-harness-id")) return { top: 9, left: 32, width: 14, height: 14, parent };
+        if (el.hasAttribute("data-session-title")) return { top: 6, left: 54, width: 100, height: 20, parent };
+        if (el.getAttribute("role") === "treeitem") return { top: 0, left: 0, width: 260, height: 32, parent };
+        return { top: 0, left: 0, width: 0, height: 0, parent };
+      };
+      const spies = [
+        vi.spyOn(HTMLElement.prototype, "offsetTop", "get").mockImplementation(function (this: HTMLElement) {
+          return box(this).top;
+        }),
+        vi.spyOn(HTMLElement.prototype, "offsetLeft", "get").mockImplementation(function (this: HTMLElement) {
+          return box(this).left;
+        }),
+        vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {
+          return box(this).width;
+        }),
+        vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+          return box(this).height;
+        }),
+        vi.spyOn(HTMLElement.prototype, "offsetParent", "get").mockImplementation(function (this: HTMLElement) {
+          return box(this).parent;
+        }),
+      ];
+      cleanups.push(() => {
+        for (const spy of spies) spy.mockRestore();
+      });
+    };
+
+    for (const [targetId, followed] of [
+      ["m-2", true],
+      ["m-3", false],
+    ] as const) {
+      const page = seatSidebar();
+      layoutFor(page.list);
+      fullWebApi(
+        makeTree(
+          {
+            "m-1": { title: "梳理布局" },
+            "m-2": { title: "核对配色（接续）" },
+            "m-3": { title: "整理记录" },
+            "old-a": { title: "核对配色" },
+            "plain-1": { title: "日常任务" },
+          },
+          { [targetId]: { sourceThreadId: "old-a", createdAtMs: 10 } },
+        ),
+      );
+      await settle();
+      must(summaryOf(page.itemOf(DEV.id)), "group summary").click();
+      await settle();
+
+      const wrapper = must(
+        page.itemOf(DEV.id).querySelector<HTMLElement>(`.cxh-group-member[data-thread="${targetId}"]`),
+        `${targetId} wrapper`,
+      );
+      const group = must(wrapper.querySelector<HTMLElement>(":scope > .cxh-handoff"), "handoff group");
+      expect(group.getAttribute("data-cxh-level"), targetId).toBe("group");
+      expect(group.hasAttribute("data-cxh-guides"), targetId).toBe(true);
+      // Summary aligns under the member's role badge (left=54).
+      expect(group.style.getPropertyValue("--cxh-title-x"), targetId).toBe("54px");
+      // Guide axis matches the group's first avatar center (8 + 20/2 + 0.5 = 18.5px).
+      expect(group.style.getPropertyValue("--cxh-guide-x"), targetId).toBe("18.5px");
+      // The vertical stem stays inside `.cxh-group-member::before`, never split with `data-cxh-lead`.
+      expect(group.hasAttribute("data-cxh-lead"), targetId).toBe(false);
+      expect(wrapper.style.getPropertyValue("--cxh-stem-end"), targetId).toBe("");
+
+      // Expanded: older copy draws its elbow at the exact same guide axis; for the last member,
+      // the member's own stem extends seamlessly to the top of old-a's 8px elbow (34 + 26 + 16 - 8 = 68px).
+      must(group.querySelector<HTMLElement>('[data-handoff-fold="old-a"]'), "fold").click();
+      await settle();
+      expect(group.hasAttribute("data-cxh-lead"), targetId).toBe(false);
+      expect(wrapper.style.getPropertyValue("--cxh-stem-end"), targetId).toBe(
+        followed ? "" : "68px",
+      );
+      const unit = must(group.querySelector<HTMLElement>(".cxh-handoff-unit"), "old-a unit");
+      expect(unit.getAttribute("data-cxh-sibling"), targetId).toBe("older");
+      expect(unit.style.getPropertyValue("--cxh-icon-cy"), targetId).toBe("16px");
+      expect(unit.style.getPropertyValue("--cxh-elbow-w"), targetId).toBe("10.5px");
+      expect(unit.getAttribute("data-cxh-guide"), targetId).toBe(followed ? null : "end");
+
+      // Collapsing the handoff clears `--cxh-stem-end` so the last member returns to ending at its own elbow.
+      must(group.querySelector<HTMLElement>('[data-handoff-fold="old-a"]'), "fold").click();
+      await settle();
+      expect(wrapper.style.getPropertyValue("--cxh-stem-end"), targetId).toBe("");
+
+      for (const stop of cleanups.splice(0)) stop();
+      document.body.replaceChildren();
+      localStorage.clear();
+    }
+  });
+
+  it("keeps a middle handed-off member on the continuous stem rule instead of the last-child ending rule", () => {
+    const css = WEB_CSS.replace(/\/\*[\s\S]*?\*\//gu, "");
+    const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/gu)].map(([, selector = "", body = ""]) => ({
+      selector: selector.replace(/\s+/gu, " ").trim(),
+      body: body.replace(/\s+/gu, " ").trim(),
+    }));
+    // No CSS rule may cut off a non-last `.cxh-group-member::before` just because it hosts `.cxh-handoff`.
+    const cutOffMiddle = rules.filter(
+      ({ selector, body }) =>
+        selector.includes(".cxh-group-member") &&
+        selector.includes(".cxh-handoff") &&
+        !selector.includes(":last-child") &&
+        body.includes("calc(100% - var(--cxh-icon-cy"),
+    );
+    expect(cutOffMiddle).toEqual([]);
+    // Last-child elbow sits flush at the bottom of its shortened `::before` (`0 100%`), not 8px too high.
+    const lastChildRule = must(
+      rules.find(({ selector }) => selector === ".cxh-group-member:last-child::before"),
+      "last-child member guide rule",
+    );
+    expect(lastChildRule.body).toContain("0 100% / 100% 8px no-repeat");
+    expect(lastChildRule.body).not.toContain("0 calc(100% - 8px)");
+    // Expanded last-child member extends its single stem to `--cxh-stem-end`, aligned with its own axis.
+    const expandedLastRule = must(
+      rules.find(
+        ({ selector }) =>
+          selector.includes(".cxh-group-member:last-child") &&
+          selector.includes(".cxh-handoff") &&
+          selector.endsWith("::before"),
+      ),
+      "expanded last-child member guide rule",
+    );
+    expect(expandedLastRule.body).toContain("calc(100% - var(--cxh-stem-end");
+  });
+
+  it("measures guides from the Role badge when Role avatars are hidden (hideRoleAvatars)", async () => {
+    const page = seatSidebar();
+    const list = page.list;
+    type Box = { top: number; left: number; width: number; height: number; parent: HTMLElement | null };
+    const box = (el: HTMLElement): Box => {
+      const parent = el.parentElement;
+      if (el === list) return { top: 100, left: 12, width: 260, height: 800, parent: null };
+      if (!list.contains(el)) return { top: 0, left: 0, width: 0, height: 0, parent: null };
+      if (el.classList.contains("groupTitle")) return { top: 6, left: 48, width: 120, height: 20, parent };
+      if (el.parentElement?.classList.contains("stack"))
+        return { top: 6, left: 8, width: 20, height: 20, parent };
+      if (el.classList.contains("avatarSlot")) return { top: 0, left: 0, width: 40, height: 32, parent };
+      if (el.classList.contains("cxh-group-fold")) return { top: 34, left: 0, width: 260, height: 200, parent };
+      if (el.classList.contains("cxh-group-member")) {
+        const index = parent ? [...parent.children].indexOf(el) : 0;
+        return { top: 34 * index, left: 0, width: 260, height: 32, parent };
+      }
+      if (el.classList.contains("cxh-handoff")) {
+        const units = el.querySelectorAll(".cxh-handoff-unit").length;
+        return { top: 34, left: 0, width: 260, height: 24 + 34 * units, parent };
+      }
+      if (el.classList.contains("cxh-handoff-fold")) return { top: 0, left: 0, width: 260, height: 24, parent };
+      if (el.classList.contains("cxh-handoff-unit")) {
+        const index = [...(parent?.querySelectorAll(".cxh-handoff-unit") ?? [])].indexOf(el);
+        return { top: 26 + 34 * index, left: 0, width: 260, height: 32, parent };
+      }
+      // Hidden Role avatar (display: none -> zero size, null offsetParent).
+      if (el.hasAttribute("data-role-avatar")) return { top: 0, left: 0, width: 0, height: 0, parent: null };
+      if (el.hasAttribute("data-role-badge")) return { top: 8, left: 32, width: 48, height: 16, parent };
+      if (el.hasAttribute("data-harness-id")) return { top: 9, left: 32, width: 14, height: 14, parent };
+      if (el.hasAttribute("data-session-title")) return { top: 6, left: 84, width: 100, height: 20, parent };
+      if (el.getAttribute("role") === "treeitem") return { top: 0, left: 0, width: 260, height: 32, parent };
+      return { top: 0, left: 0, width: 0, height: 0, parent };
+    };
+    const spies = [
+      vi.spyOn(HTMLElement.prototype, "offsetTop", "get").mockImplementation(function (this: HTMLElement) {
+        return box(this).top;
+      }),
+      vi.spyOn(HTMLElement.prototype, "offsetLeft", "get").mockImplementation(function (this: HTMLElement) {
+        return box(this).left;
+      }),
+      vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {
+        return box(this).width;
+      }),
+      vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+        return box(this).height;
+      }),
+      vi.spyOn(HTMLElement.prototype, "offsetParent", "get").mockImplementation(function (this: HTMLElement) {
+        return box(this).parent;
+      }),
+    ];
+    cleanups.push(() => {
+      for (const spy of spies) spy.mockRestore();
+    });
+    fullWebApi(
+      makeTree(
+        {
+          "m-1": { title: "梳理布局" },
+          "m-2": { title: "核对配色（接续）" },
+          "m-3": { title: "整理记录" },
+          "old-a": { title: "核对配色" },
+          "plain-1": { title: "日常任务" },
+        },
+        { "m-2": { sourceThreadId: "old-a", createdAtMs: 10 } },
+      ),
+    );
+    await settle();
+    must(summaryOf(page.itemOf(DEV.id)), "group summary").click();
+    await settle();
+
+    const wrapper = must(
+      page.itemOf(DEV.id).querySelector<HTMLElement>('.cxh-group-member[data-thread="m-2"]'),
+      "m-2 wrapper",
+    );
+    // Skips the hidden Role avatar and measures from the visible Role badge (top=8, height=16 -> cy=16px, left=32 -> elbow=10.5px).
+    expect(wrapper.style.getPropertyValue("--cxh-icon-cy")).toBe("16px");
+    expect(wrapper.style.getPropertyValue("--cxh-elbow-w")).toBe("10.5px");
+    const group = must(wrapper.querySelector<HTMLElement>(":scope > .cxh-handoff"), "handoff group");
+    expect(group.style.getPropertyValue("--cxh-guide-x")).toBe("18.5px");
+    expect(group.hasAttribute("data-cxh-lead")).toBe(false);
   });
 });

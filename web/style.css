@@ -454,14 +454,50 @@
       0 calc(var(--cxh-icon-cy, 16px) - 8px) / 100% 8px no-repeat;
 }
 
-/* The last member has no stem below its elbow. */
+/* The last member has no stem below its elbow; `0 100%` aligns the 8px elbow flush to its bottom. */
 .cxh-group-member:last-child::before {
   bottom: calc(100% - var(--cxh-icon-cy, 16px));
   mask:
     linear-gradient(transparent var(--cxh-stem-start, 0px), black 0) 0 0 / 1px calc(100% - 8px)
       no-repeat,
     url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 8" preserveAspectRatio="none"><path d="M.5 0V1Q.5 3.3 2.5 4.5L10.5 7.5" fill="none" stroke="black" stroke-width="1" vector-effect="non-scaling-stroke"/></svg>')
-      0 calc(100% - 8px) / 100% 8px no-repeat;
+      0 100% / 100% 8px no-repeat;
+}
+
+/*
+ * When the last member's handoff is expanded, extend its single unbroken stem straight through its
+ * own elbow down to the top of the last older copy's 8px elbow (--cxh-stem-end).
+ */
+.cxh-group-member:last-child:has(> .cxh-handoff[data-cxh-guides] > [data-cxh-sibling="older"])::before {
+  bottom: calc(100% - var(--cxh-stem-end, 16px));
+  mask:
+    linear-gradient(transparent var(--cxh-stem-start, 0px), black 0) 0 0 / 1px 100% no-repeat,
+    url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 8" preserveAspectRatio="none"><path d="M.5 0V1Q.5 3.3 2.5 4.5L10.5 7.5" fill="none" stroke="black" stroke-width="1" vector-effect="non-scaling-stroke"/></svg>')
+      0 calc(var(--cxh-icon-cy, 16px) - 8px) / 100% 8px no-repeat;
+}
+
+/*
+ * Older copies inside an expanded group handoff sit beside `.cxh-group-member::before`'s single
+ * vertical stem and draw only their 8px elbow. Where the stem continues past the copy, clipping
+ * the leftmost 1px keeps the translucent stem painted once; the last copy of the last member
+ * (`data-cxh-guide="end"`) meets the stem's end directly at `icon_cy - 8px`.
+ */
+[data-cxh-level="group"][data-cxh-guides] > [data-cxh-sibling="older"]::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: var(--cxh-guide-x, 14.5px);
+  top: calc(var(--cxh-icon-cy, 16px) - 8px);
+  height: 8px;
+  width: var(--cxh-elbow-w, 10px);
+  pointer-events: none;
+  z-index: 1;
+  background: var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 18%, transparent));
+  mask: url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 8" preserveAspectRatio="none"><path d="M.5 0V1Q.5 3.3 2.5 4.5L10.5 7.5" fill="none" stroke="black" stroke-width="1" vector-effect="non-scaling-stroke"/></svg>')
+    0 0 / 100% 8px no-repeat;
+}
+
+[data-cxh-level="group"][data-cxh-guides] > [data-cxh-sibling="older"]:not([data-cxh-guide="end"])::before {
+  clip-path: inset(0 0 0 1px);
 }
 
 /*

@@ -51,8 +51,12 @@ import { SIDEBAR_REGION_SELECTOR, createSidebarObserver } from "./sidebar-observ
  * expands its parents on Desktop.
  *
  * A member that a handoff group holds, codexhost's or another extension's (handoff-web.ts), stays
- * with its handoff, where it is: the group folds its other members, and its summary line still
- * counts it.
+ * with its handoff where it is when matched only by name (before codexhost 0.34.0) or when it is
+ * not the newest Thread of the chain. When the newest Thread of a handoff chain is a member whose
+ * prefix carries the group's id (`data-group-room-id`, codexhost 0.34.0 and later) and the group
+ * has its own row in the same list, the chain follows that member into the group instead: the
+ * member folds normally, the group's summary counts only members, and when expanded the handoff
+ * attaches its folded line and older Threads after that member's copy.
  *
  * The extension's settings turn it off (`foldGroupMembers`, read through `api.storage`); it then
  * leaves Web's sidebar exactly as it is. Until the settings are read, nothing folds.
@@ -71,7 +75,19 @@ const PREFIX_SELECTOR = `[${PREFIX_ATTRIBUTE}]`;
 const MIRROR_PREFIX_ATTRIBUTE = "data-cxh-group-prefix";
 const BRANCH_SELECTOR = "[data-thread-branch]";
 const STATUS_ATTRIBUTE = "data-session-status";
-const ICON_SELECTOR = "[data-harness-id], [data-role-avatar]";
+/**
+ * What a group member's guide elbow turns into, in order: its agent icon, the agent icon mounted
+ * for an expandable Role parent when Role avatars are hidden, its Role avatar, its fold button,
+ * its Role label (when Role avatars are hidden on a standalone member), or its title.
+ */
+const MEMBER_ANCHOR_SELECTORS = [
+  "[data-harness-id]",
+  "[data-cxh-role-agent]",
+  "[data-role-avatar]",
+  "[data-thread-icon-toggle]",
+  "[data-role-badge]",
+  "[data-session-title]",
+] as const;
 /** How far Web indents a list's rows and their guides, which a copy one level in extends. */
 const INDENT_PROPERTY = "--dsh-workspace-indent";
 /** One level of Web's tree. */
@@ -145,10 +161,117 @@ export function createThreadClaims(): ThreadClaims & {
   };
 }
 
+/** A group member in Recent that can host a handoff chain whose newest Thread is that member. */
+export interface GroupHandoffSlot {
+  readonly roomId: string;
+  /** The `.cxh-group-member` holding the member's copy while the group is expanded; null otherwise. */
+  readonly wrapper: HTMLElement | null;
+  /** The `.cxh-group-fold` carrying `--cxh-group-axis` while the group is expanded; null otherwise. */
+  readonly foldContainer: HTMLElement | null;
+  /** Whether another member follows this member in the expanded group. */
+  readonly followed: boolean;
+  /** The member's list indent (`calc(base + 24px)`), or null when padded on the wrapper instead. */
+  readonly indent: string | null;
+  /** Changes when the member's copy or the group's guide axis changes, so the handoff re-measures. */
+  readonly revision: string;
+}
+
+/**
+ * Coordinates group-hosted handoffs between `group-web.ts` and `handoff-web.ts`:
+ * - `group-web.ts` publishes every `(list, threadId)` member matched by `data-group-room-id` in a
+ *   list that also shows `recent-group:<roomId>` (while `foldGroupMembers` is on), together with
+ *   its expanded `.cxh-group-member` wrapper once rendered.
+ * - `handoff-web.ts` reads those slots to place chains whose newest Thread is such a member inside
+ *   its group, and publishes which groups hold an open older Thread so `group-web.ts` expands them
+ *   for the current window.
+ */
+export interface GroupHandoffBridge {
+  slot(list: Element, threadId: string): GroupHandoffSlot | undefined;
+  subscribeSlots(listener: () => void): () => void;
+  openInRoom(roomId: string): string | null;
+  subscribeOpens(listener: () => void): () => void;
+  publishSlots(slots: ReadonlyMap<Element, ReadonlyMap<string, GroupHandoffSlot>>): void;
+  publishOpens(openByRoom: ReadonlyMap<string, string>): void;
+}
+
+function sameSlot(a: GroupHandoffSlot | undefined, b: GroupHandoffSlot): boolean {
+  return (
+    a !== undefined &&
+    a.roomId === b.roomId &&
+    a.wrapper === b.wrapper &&
+    a.foldContainer === b.foldContainer &&
+    a.followed === b.followed &&
+    a.indent === b.indent &&
+    a.revision === b.revision
+  );
+}
+
+/** Creates the small bridge wired in `index.ts` between `group-web.ts` and `handoff-web.ts`. */
+export function createGroupHandoffBridge(): GroupHandoffBridge {
+  let slots = new Map<Element, Map<string, GroupHandoffSlot>>();
+  let opens = new Map<string, string>();
+  const slotListeners = new Set<() => void>();
+  const openListeners = new Set<() => void>();
+  return {
+    slot: (list, threadId) => slots.get(list)?.get(threadId),
+    subscribeSlots(listener) {
+      slotListeners.add(listener);
+      return () => {
+        slotListeners.delete(listener);
+      };
+    },
+    openInRoom: (roomId) => opens.get(roomId) ?? null,
+    subscribeOpens(listener) {
+      openListeners.add(listener);
+      return () => {
+        openListeners.delete(listener);
+      };
+    },
+    publishSlots(next) {
+      let equal = next.size === slots.size;
+      if (equal) {
+        for (const [list, nextMembers] of next) {
+          const prevMembers = slots.get(list);
+          if (!prevMembers || prevMembers.size !== nextMembers.size) {
+            equal = false;
+            break;
+          }
+          for (const [threadId, slot] of nextMembers) {
+            if (!sameSlot(prevMembers.get(threadId), slot)) {
+              equal = false;
+              break;
+            }
+          }
+          if (!equal) break;
+        }
+      }
+      if (equal) return;
+      slots = new Map([...next].map(([list, members]) => [list, new Map(members)]));
+      for (const listener of [...slotListeners]) listener();
+    },
+    publishOpens(next) {
+      let equal = next.size === opens.size;
+      if (equal) {
+        for (const [roomId, threadId] of next) {
+          if (opens.get(roomId) !== threadId) {
+            equal = false;
+            break;
+          }
+        }
+      }
+      if (equal) return;
+      opens = new Map(next);
+      for (const listener of [...openListeners]) listener();
+    },
+  };
+}
+
 export interface WebGroupOptions {
   root?: Document;
   /** Threads a handoff group holds: they stay with their handoff. */
   claims?: ThreadClaims;
+  /** Shared bridge for handoff chains whose newest Thread is a member identified by room id. */
+  groupHandoffs?: GroupHandoffBridge;
 }
 
 /** A member Thread's row in Recent. */
@@ -405,13 +528,21 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     return counts.size === 1 && total !== undefined && total >= shown ? total : null;
   };
 
+  /** A member matched to its group by `data-group-room-id` in a list that shows the group's row. */
+  interface HostedMember {
+    list: HTMLElement;
+    roomId: string;
+    threadId: string;
+  }
+
   /**
-   * The group chats in Recent whose members fold, as the page shows them now; null when the page is
-   * not built as the extension knows it, which leaves the whole sidebar as Web shows it.
+   * The group chats in Recent whose members fold, plus every member matched by `data-group-room-id`
+   * in a list that also shows its group's row; null when the page is not built as the extension
+   * knows it, which leaves the whole sidebar as Web shows it.
    */
-  const plan = (): Room[] | null => {
+  const plan = (): { rooms: Room[]; idMembers: HostedMember[] } | null => {
     const scope = root.querySelector(SIDEBAR_REGION_SELECTOR);
-    if (!scope) return [];
+    if (!scope) return { rooms: [], idMembers: [] };
     // From codexhost 0.34.0 on, a member's prefix carries its group's id too; it is no group row.
     const groupRows = [
       ...scope.querySelectorAll<HTMLElement>(`[${ROOM_ATTRIBUTE}]:not(${PREFIX_SELECTOR})`),
@@ -435,6 +566,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     const members = new Map<Element, Member[]>();
     const claimed = options.claims?.current() ?? new Set<string>();
     const rooms: Room[] = [];
+    const idMembers: HostedMember[] = [];
     for (const row of groupRows) {
       if (!row.getAttribute(ROW_KEY_ATTRIBUTE)?.startsWith(RECENT_KEY)) continue;
       const roomId = row.getAttribute(ROOM_ATTRIBUTE)?.trim() ?? "";
@@ -455,6 +587,11 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
       const own = listed.filter((member) =>
         member.roomId !== null ? member.roomId === roomId : named && member.name === name,
       );
+      // Publish every id-matched member before filtering by claims so a newly enabled group fold
+      // can take back a chain even when its newest member is the only member of the group.
+      for (const member of own) {
+        if (member.roomId === roomId) idMembers.push({ list, roomId, threadId: member.threadId });
+      }
       // A member a handoff group holds stays with its handoff.
       const folding = own.filter((member) => !claimed.has(member.threadId));
       if (folding.length === 0) continue;
@@ -473,13 +610,20 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
         members: folding,
         open:
           folding.find((member) => member.row.getAttribute("aria-current") === "page")?.threadId ??
+          options.groupHandoffs?.openInRoom(roomId) ??
           null,
         total: byId ? own.length : totalOf(rowsOfRoom.get(roomId) ?? [], own.length),
         running: own.filter((member) => member.status === "ongoing").length,
         waiting: own.filter((member) => member.status === "warning").length,
       });
     }
-    return rooms;
+    return { rooms, idMembers };
+  };
+
+  /** Web's list indent extended by one level, or null when the list gives none. */
+  const indentOf = (list: HTMLElement): string | null => {
+    const base = list.style.getPropertyValue(INDENT_PROPERTY).trim();
+    return base ? `calc(${base} + ${String(LEVEL_PX)}px)` : null;
   };
 
   /** Copies of the members' rows, one level in, in the order Web lists them. */
@@ -494,8 +638,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     setAttribute(list, "aria-label", room.name);
     // Web indents a list's rows, and the guides of their trees, by this property; a copy one level
     // in extends it. Without it, the copy is set in by its own padding instead.
-    const base = room.list.style.getPropertyValue(INDENT_PROPERTY).trim();
-    const indent = base ? `calc(${base} + ${String(LEVEL_PX)}px)` : null;
+    const indent = indentOf(room.list);
     const wrappers = new Map<string, HTMLElement>();
     fold.natives = new Map();
     for (const member of room.members) {
@@ -517,7 +660,10 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
         }
         if (indent) copy.style.setProperty(INDENT_PROPERTY, indent);
         setAttribute(wrapper, "data-indent", indent ? null : "pad");
-        wrapper.replaceChildren(copy);
+        // Keep any handoff container appended after the member's copy intact when rebuilding it.
+        const previous = wrapper.querySelector(":scope > [data-thread-branch]");
+        if (previous) previous.replaceWith(copy);
+        else wrapper.prepend(copy);
         wrapper.dataset.signature = signature;
       }
       wrappers.set(member.threadId, wrapper);
@@ -596,15 +742,24 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     set(slot, "--cxh-chevron-x", px(avatarBox.x - layoutOffset(room.avatars).x));
     set(slot, "--cxh-chevron-w", px(avatar.offsetWidth));
     if (fold.wrappers.size === 0) return;
+    const visible = (element: HTMLElement): boolean =>
+      element.offsetWidth > 0 &&
+      element.offsetHeight > 0 &&
+      view.getComputedStyle(element).visibility !== "hidden";
+    const anchorOf = (row: Element): HTMLElement | null => {
+      for (const selector of MEMBER_ANCHOR_SELECTORS)
+        for (const candidate of row.querySelectorAll<HTMLElement>(selector))
+          if (visible(candidate)) return candidate;
+      return null;
+    };
     const axis = avatarBox.x - box.x + avatar.offsetWidth / 2 + 0.5;
     const avatarBottom = avatarBox.y - box.y + avatar.offsetHeight;
     set(container, "--cxh-group-axis", px(axis));
     let index = 0;
     for (const wrapper of fold.wrappers.values()) {
       const top = layoutOffset(wrapper).y - box.y;
-      const icon = wrapper
-        .querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`)
-        ?.querySelector<HTMLElement>(ICON_SELECTOR);
+      const row = wrapper.firstElementChild?.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
+      const icon = row ? anchorOf(row) : null;
       if (icon) {
         const iconBox = layoutOffset(icon);
         set(wrapper, "--cxh-icon-cy", px(iconBox.y - box.y - top + icon.offsetHeight / 2));
@@ -673,8 +828,15 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
       container.addEventListener(type, (event) => event.stopPropagation(), { signal });
     const memberAt = (target: EventTarget | null) => {
       const wrapper = closestElement(target, ".cxh-group-member");
+      const copy = wrapper?.firstElementChild ?? null;
       const native = wrapper ? fold.natives.get(wrapper.dataset.thread ?? "") : undefined;
-      return wrapper && native && container.contains(wrapper) ? { wrapper, native } : null;
+      return wrapper &&
+        copy &&
+        native &&
+        container.contains(wrapper) &&
+        copy.contains(target as Node)
+        ? { wrapper, copy, native }
+        : null;
     };
     container.addEventListener(
       "click",
@@ -693,7 +855,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
         forwardPress(
           view,
           member.wrapper,
-          member.wrapper.firstElementChild,
+          member.copy,
           member.native,
           event.target as Element,
         );
@@ -721,7 +883,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
         event.stopPropagation();
         forwardMenu(
           view,
-          member.wrapper.firstElementChild,
+          member.copy,
           member.native,
           event.target as Element,
           event.clientX,
@@ -771,7 +933,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     return fold;
   };
 
-  const render = (rooms: readonly Room[]): void => {
+  const render = (rooms: readonly Room[], idMembers: readonly HostedMember[]): void => {
     const scope = root.querySelector(SIDEBAR_REGION_SELECTOR);
     const style = scope ? collapseStyle(scope) : "summary";
     const nextMarks = new Map<Element, Mark>();
@@ -842,13 +1004,48 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     for (const element of [...marks.keys()]) if (!nextMarks.has(element)) setMark(element, null);
     for (const [element, mark] of nextMarks) setMark(element, mark);
     mirrors.release(mirrored);
+    if (options.groupHandoffs) {
+      const nextSlots = new Map<Element, Map<string, GroupHandoffSlot>>();
+      const orders = new Map<string, string[]>();
+      for (const { list, roomId, threadId } of idMembers) {
+        let byThread = nextSlots.get(list);
+        if (!byThread) nextSlots.set(list, (byThread = new Map()));
+        const fold = folds.get(roomId);
+        const wrapper = fold && isExpanded(roomId) ? (fold.wrappers.get(threadId) ?? null) : null;
+        if (fold && wrapper && wrapper.isConnected) {
+          let order = orders.get(roomId);
+          if (!order) orders.set(roomId, (order = [...fold.wrappers.keys()]));
+          const index = order.indexOf(threadId);
+          const axis = fold.mount.container.style.getPropertyValue("--cxh-group-axis");
+          byThread.set(threadId, {
+            roomId,
+            wrapper,
+            foldContainer: fold.mount.container,
+            followed: index >= 0 && index < order.length - 1,
+            indent: indentOf(list),
+            revision: `${wrapper.dataset.signature ?? ""}|${axis}`,
+          });
+        } else {
+          byThread.set(threadId, {
+            roomId,
+            wrapper: null,
+            foldContainer: null,
+            followed: false,
+            indent: null,
+            revision: "",
+          });
+        }
+      }
+      options.groupHandoffs.publishSlots(nextSlots);
+    }
   };
 
   const apply = (): void => {
     scheduled = false;
     rafId = undefined;
     if (disposed || api.signal.aborted) return;
-    render(enabled === true ? (plan() ?? []) : []);
+    const planned = enabled === true ? plan() : null;
+    render(planned?.rooms ?? [], planned?.idMembers ?? []);
   };
 
   const schedule = (): void => {
@@ -905,6 +1102,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     subtree: false,
   });
   const stopClaims = options.claims?.subscribe(schedule);
+  const stopOpens = options.groupHandoffs?.subscribeOpens(schedule);
   const setEnabled = (next: boolean): void => {
     if (disposed || next === enabled) return;
     enabled = next;
@@ -940,6 +1138,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     if (disposed) return;
     disposed = true;
     stopClaims?.();
+    stopOpens?.();
     try {
       stopSettings?.();
     } catch {
@@ -955,6 +1154,7 @@ export function activateWebGroups(api: WebExtensionApi, options: WebGroupOptions
     // After an abort, the host takes its marks away itself.
     if (!api.signal.aborted) for (const element of [...marks.keys()]) setMark(element, null);
     marks.clear();
+    options.groupHandoffs?.publishSlots(new Map());
   };
   api.track(dispose);
   return dispose;

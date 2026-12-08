@@ -1016,6 +1016,8 @@ var FOLD_CLASS = "cxh-handoff-fold";
 var SUMMARY_CLASS = "cxh-handoff-summary";
 var FOLD_ATTRIBUTE = "data-handoff-fold";
 var HANDED_OFF_ATTRIBUTE = "data-cxh-handed-off";
+var WORKSPACE_INDENT_PROPERTY = "--dsh-workspace-indent";
+var GROUP_AXIS_PROPERTY = "--cxh-group-axis";
 var LEVEL_ATTRIBUTE = "data-cxh-level";
 var SIBLING_ATTRIBUTE2 = "data-cxh-sibling";
 var GUIDES_ATTRIBUTE = "data-cxh-guides";
@@ -1463,6 +1465,7 @@ function activateWebHandoffs(api, options = {}) {
     const group = groups.get(key);
     if (!group) return;
     groups.delete(key);
+    if (group.level === "group") group.host.style.removeProperty("--cxh-stem-end");
     group.mount.dispose();
   };
   const shows = (element) => element.offsetWidth > 0 && element.offsetHeight > 0 && view.getComputedStyle(element).visibility !== "hidden";
@@ -1508,16 +1511,48 @@ function activateWebHandoffs(api, options = {}) {
       else if (element.style.getPropertyValue(name) !== value) element.style.setProperty(name, value);
     };
     const box = layoutOffset(container);
-    const headRow = group.mode === "root" ? group.host.querySelector(ROW_SELECTOR2) : container.querySelector(`.${UNIT_CLASS} [${MIRROR_KEY_ATTRIBUTE}]`);
+    const headRow = group.mode === "root" ? group.level === "group" ? group.host.firstElementChild?.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`) ?? null : group.host.querySelector(ROW_SELECTOR2) : container.querySelector(`.${UNIT_CLASS} [${MIRROR_KEY_ATTRIBUTE}]`);
     const start = headRow ? summaryStartOf(headRow) : null;
     if (start !== null) set(container, "--cxh-title-x", px(start - box.x));
-    setAttribute(container, GUIDES_ATTRIBUTE, group.level === "child" && group.guides ? "" : null);
     const headIcon = headRow ? iconOrRow(headRow) : null;
+    const iconMiddle = (icon) => layoutOffset(icon).y + (icon.offsetHeight || ICON_PX) / 2;
+    const olderUnits = [...container.children].filter(
+      (child) => child instanceof view.HTMLElement && child.getAttribute(SIBLING_ATTRIBUTE2) === "older"
+    );
+    if (group.level === "group") {
+      const axis = Number.parseFloat(
+        group.foldContainer?.style.getPropertyValue(GROUP_AXIS_PROPERTY) ?? ""
+      );
+      setAttribute(container, LEAD_ATTRIBUTE, null);
+      if (!group.guides || !headRow || !headIcon || !Number.isFinite(axis)) {
+        setAttribute(container, GUIDES_ATTRIBUTE, null);
+        set(group.host, "--cxh-stem-end", null);
+        return;
+      }
+      setAttribute(container, GUIDES_ATTRIBUTE, "");
+      const guideX2 = layoutOffset(group.host).x + axis - box.x;
+      set(container, "--cxh-guide-x", px(guideX2));
+      let lastEnd = null;
+      olderUnits.forEach((unit, index) => {
+        const row = unit.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
+        const last = index === olderUnits.length - 1 && !group.followed;
+        if (row) {
+          const unitIcon = iconOrRow(row);
+          const midY = iconMiddle(unitIcon);
+          set(unit, "--cxh-icon-cy", px(midY - layoutOffset(unit).y));
+          set(unit, "--cxh-elbow-w", px(Math.max(4, layoutOffset(unitIcon).x - box.x - guideX2 - 3)));
+          if (last) lastEnd = midY - layoutOffset(group.host).y - 8;
+        }
+        setAttribute(unit, GUIDE_END_ATTRIBUTE, last ? "end" : null);
+      });
+      set(group.host, "--cxh-stem-end", lastEnd !== null ? px(Math.max(0, lastEnd)) : null);
+      return;
+    }
+    setAttribute(container, GUIDES_ATTRIBUTE, group.level === "child" && group.guides ? "" : null);
     if (group.level !== "child" || !group.guides || !headRow || !headIcon) {
       setAttribute(container, LEAD_ATTRIBUTE, null);
       return;
     }
-    const iconMiddle = (icon) => layoutOffset(icon).y + (icon.offsetHeight || ICON_PX) / 2;
     const drawn = view.getComputedStyle(group.host, "::before");
     let guideX = Number.parseFloat(drawn.getPropertyValue("left"));
     let elbow = Number.parseFloat(drawn.getPropertyValue("width"));
@@ -1533,9 +1568,6 @@ function activateWebHandoffs(api, options = {}) {
     set(container, "--cxh-guide-x", px(guideX));
     set(container, "--cxh-elbow-w", px(Math.max(4, elbow)));
     const leadTop = iconMiddle(headIcon) - box.y - ELBOW_LEAVES_PX;
-    const olderUnits = [...container.children].filter(
-      (child) => child instanceof view.HTMLElement && child.getAttribute(SIBLING_ATTRIBUTE2) === "older"
-    );
     const first = olderUnits[0];
     const leadEnd = first ? layoutOffset(first).y - box.y : group.followed ? container.offsetHeight + ROW_GAP_PX : null;
     setAttribute(container, LEAD_ATTRIBUTE, leadEnd === null ? null : "");
@@ -1625,12 +1657,19 @@ function activateWebHandoffs(api, options = {}) {
         }
       }
       wrapper.dataset.signature = signature;
+      if (group.level === "group") {
+        const branch = wrapper.firstElementChild;
+        if (branch instanceof view.HTMLElement) {
+          if (group.indent) branch.style.setProperty(WORKSPACE_INDENT_PROPERTY, group.indent);
+          else branch.style.removeProperty(WORKSPACE_INDENT_PROPERTY);
+        }
+      }
       const row = wrapper.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
       if (row) setAttribute(row, HANDED_OFF_ATTRIBUTE, unit.older ? "" : null);
       setAttribute(
         wrapper,
         SIBLING_ATTRIBUTE2,
-        group.level === "child" ? unit.older ? "older" : "head" : null
+        group.level === "child" || group.level === "group" ? unit.older ? "older" : "head" : null
       );
       wrappers.push(wrapper);
       next.set(unit.threadId, wrapper);
@@ -1706,6 +1745,8 @@ function activateWebHandoffs(api, options = {}) {
     const mirrored = /* @__PURE__ */ new Set();
     const hosts = /* @__PURE__ */ new Set();
     const holding = /* @__PURE__ */ new Set();
+    const groupHostedHeads = /* @__PURE__ */ new Set();
+    const openInRooms = /* @__PURE__ */ new Map();
     const placeChain = (key, level, drawable, branchOf, position) => {
       const present = drawable.filter((threadId) => branchOf.has(threadId));
       const [head] = drawable;
@@ -1772,6 +1813,8 @@ function activateWebHandoffs(api, options = {}) {
           level,
           guides: false,
           followed: false,
+          foldContainer: null,
+          indent: null,
           mount,
           wrappers: /* @__PURE__ */ new Map(),
           units,
@@ -1786,6 +1829,83 @@ function activateWebHandoffs(api, options = {}) {
       renderUnits(group, info, mirrored);
       if (host.lastElementChild !== group.mount.container) host.append(group.mount.container);
       return group;
+    };
+    const placeGroupChain = (list, slot, drawable, branchOf) => {
+      const [head, ...older] = drawable;
+      if (head === void 0 || older.length === 0) return;
+      groupHostedHeads.add(head);
+      for (const threadId of older) {
+        const branch = branchOf.get(threadId);
+        if (branch) nextMarks.set(branch, "hidden");
+        holding.add(threadId);
+      }
+      const chainKey = handoffChainKey(drawable);
+      reveal(chainKey, older);
+      if (opened !== null && older.some((threadId) => openWay.has(threadId))) {
+        if (!openInRooms.has(slot.roomId)) openInRooms.set(slot.roomId, opened);
+      }
+      const host = slot.wrapper;
+      if (!host || !host.isConnected) return;
+      const groupKey = `group\0${listKey(list)}\0${slot.roomId}\0${head}`;
+      liveGroups.add(groupKey);
+      hosts.add(host);
+      const counts = { running: 0, pending: 0, unread: 0 };
+      for (const threadId of older) {
+        const state = stateOf(threadId, branchOf.get(threadId) ?? null);
+        if (state) counts[state] += 1;
+      }
+      const fold = {
+        chainKey,
+        expanded: isFoldExpanded(chainKey),
+        count: older.length,
+        ...counts,
+        children: busyBelow(older),
+        title: titleOf(head, branchOf.get(head) ?? null, info)
+      };
+      const units = (fold.expanded ? older : []).map((threadId) => ({
+        threadId,
+        native: branchOf.get(threadId) ?? null,
+        older: true
+      }));
+      let group = groups.get(groupKey);
+      if (group && (group.host !== host || !group.mount.container.isConnected)) {
+        disposeGroup(groupKey);
+        group = void 0;
+      }
+      if (!group) {
+        const container = root.createElement("div");
+        host.append(container);
+        const mount = { container, dispose: () => container.remove() };
+        container.classList.add(GROUP_CLASS);
+        container.setAttribute("role", "group");
+        container.setAttribute("data-mode", "root");
+        container.setAttribute(LEVEL_ATTRIBUTE, "group");
+        wire(container);
+        group = {
+          key: groupKey,
+          host,
+          mode: "root",
+          level: "group",
+          guides: true,
+          followed: slot.followed,
+          foldContainer: slot.foldContainer,
+          indent: slot.indent,
+          mount,
+          wrappers: /* @__PURE__ */ new Map(),
+          units,
+          foldLine: null,
+          fold
+        };
+        groups.set(groupKey, group);
+      }
+      group.guides = true;
+      group.followed = slot.followed;
+      group.foldContainer = slot.foldContainer;
+      group.indent = slot.indent;
+      group.units = units;
+      group.fold = fold;
+      renderUnits(group, info, mirrored);
+      if (host.lastElementChild !== group.mount.container) host.append(group.mount.container);
     };
     const pinned = pinnedLists(lists);
     const listed = [...lists].map(([list, entries]) => {
@@ -1811,7 +1931,12 @@ function activateWebHandoffs(api, options = {}) {
         const drawable = shown.filter(
           (threadId) => branchOf.has(threadId) || !inPinned && describable(threadId)
         );
-        placeChain(listKey(list), "top", drawable, branchOf, position);
+        const slot = !inPinned && branchOf.has(newest) ? options.groupHandoffs?.slot(list, newest) : void 0;
+        if (slot) {
+          placeGroupChain(list, slot, drawable, branchOf);
+        } else {
+          placeChain(listKey(list), "top", drawable, branchOf, position);
+        }
       }
     }
     const nextGuideEnds = /* @__PURE__ */ new Set();
@@ -1880,7 +2005,9 @@ function activateWebHandoffs(api, options = {}) {
       observedHosts.add(host);
     }
     for (const group of groups.values()) measure(group);
+    for (const head of groupHostedHeads) holding.delete(head);
     tellClaims(holding);
+    options.groupHandoffs?.publishOpens(openInRooms);
   };
   const scheduleApply = () => {
     if (disposed || applyScheduled) return;
@@ -1978,10 +2105,12 @@ function activateWebHandoffs(api, options = {}) {
       if (!api.signal.aborted) console.warn("codexhost did not tell the open Thread", error);
     }
   }
+  const stopGroupSlots = options.groupHandoffs?.subscribeSlots(scheduleApply);
   const timer = view.setInterval(scheduleApply, 6e4);
   const dispose = () => {
     if (disposed) return;
     disposed = true;
+    stopGroupSlots?.();
     stopWatching();
     stopThreadLinks();
     stopSession?.();
@@ -1999,6 +2128,7 @@ function activateWebHandoffs(api, options = {}) {
     marks.clear();
     guideEnds.clear();
     tellClaims(/* @__PURE__ */ new Set());
+    options.groupHandoffs?.publishOpens(/* @__PURE__ */ new Map());
   };
   api.track(dispose);
   return dispose;
@@ -2015,7 +2145,14 @@ var PREFIX_SELECTOR = `[${PREFIX_ATTRIBUTE}]`;
 var MIRROR_PREFIX_ATTRIBUTE = "data-cxh-group-prefix";
 var BRANCH_SELECTOR2 = "[data-thread-branch]";
 var STATUS_ATTRIBUTE = "data-session-status";
-var ICON_SELECTOR2 = "[data-harness-id], [data-role-avatar]";
+var MEMBER_ANCHOR_SELECTORS = [
+  "[data-harness-id]",
+  "[data-cxh-role-agent]",
+  "[data-role-avatar]",
+  "[data-thread-icon-toggle]",
+  "[data-role-badge]",
+  "[data-session-title]"
+];
 var INDENT_PROPERTY = "--dsh-workspace-indent";
 var LEVEL_PX = 24;
 var GUIDE_GAP_PX = 10;
@@ -2043,6 +2180,67 @@ function createThreadClaims() {
     publish(threadIds) {
       held = new Set(threadIds);
       for (const listener of [...listeners]) listener();
+    }
+  };
+}
+function sameSlot(a, b) {
+  return a !== void 0 && a.roomId === b.roomId && a.wrapper === b.wrapper && a.foldContainer === b.foldContainer && a.followed === b.followed && a.indent === b.indent && a.revision === b.revision;
+}
+function createGroupHandoffBridge() {
+  let slots = /* @__PURE__ */ new Map();
+  let opens = /* @__PURE__ */ new Map();
+  const slotListeners = /* @__PURE__ */ new Set();
+  const openListeners = /* @__PURE__ */ new Set();
+  return {
+    slot: (list, threadId) => slots.get(list)?.get(threadId),
+    subscribeSlots(listener) {
+      slotListeners.add(listener);
+      return () => {
+        slotListeners.delete(listener);
+      };
+    },
+    openInRoom: (roomId) => opens.get(roomId) ?? null,
+    subscribeOpens(listener) {
+      openListeners.add(listener);
+      return () => {
+        openListeners.delete(listener);
+      };
+    },
+    publishSlots(next) {
+      let equal = next.size === slots.size;
+      if (equal) {
+        for (const [list, nextMembers] of next) {
+          const prevMembers = slots.get(list);
+          if (!prevMembers || prevMembers.size !== nextMembers.size) {
+            equal = false;
+            break;
+          }
+          for (const [threadId, slot] of nextMembers) {
+            if (!sameSlot(prevMembers.get(threadId), slot)) {
+              equal = false;
+              break;
+            }
+          }
+          if (!equal) break;
+        }
+      }
+      if (equal) return;
+      slots = new Map([...next].map(([list, members]) => [list, new Map(members)]));
+      for (const listener of [...slotListeners]) listener();
+    },
+    publishOpens(next) {
+      let equal = next.size === opens.size;
+      if (equal) {
+        for (const [roomId, threadId] of next) {
+          if (opens.get(roomId) !== threadId) {
+            equal = false;
+            break;
+          }
+        }
+      }
+      if (equal) return;
+      opens = new Map(next);
+      for (const listener of [...openListeners]) listener();
     }
   };
 }
@@ -2189,7 +2387,7 @@ function activateWebGroups(api, options = {}) {
   };
   const plan = () => {
     const scope = root.querySelector(SIDEBAR_REGION_SELECTOR);
-    if (!scope) return [];
+    if (!scope) return { rooms: [], idMembers: [] };
     const groupRows = [
       ...scope.querySelectorAll(`[${ROOM_ATTRIBUTE}]:not(${PREFIX_SELECTOR})`)
     ].filter((row) => !row.closest(MOUNT_SELECTOR));
@@ -2210,6 +2408,7 @@ function activateWebGroups(api, options = {}) {
     const members = /* @__PURE__ */ new Map();
     const claimed = options.claims?.current() ?? /* @__PURE__ */ new Set();
     const rooms = [];
+    const idMembers = [];
     for (const row of groupRows) {
       if (!row.getAttribute(ROW_KEY_ATTRIBUTE)?.startsWith(RECENT_KEY)) continue;
       const roomId = row.getAttribute(ROOM_ATTRIBUTE)?.trim() ?? "";
@@ -2228,6 +2427,9 @@ function activateWebGroups(api, options = {}) {
       const own = listed.filter(
         (member) => member.roomId !== null ? member.roomId === roomId : named && member.name === name
       );
+      for (const member of own) {
+        if (member.roomId === roomId) idMembers.push({ list, roomId, threadId: member.threadId });
+      }
       const folding = own.filter((member) => !claimed.has(member.threadId));
       if (folding.length === 0) continue;
       const byId = own.some((member) => member.roomId !== null);
@@ -2239,13 +2441,17 @@ function activateWebGroups(api, options = {}) {
         row,
         avatars,
         members: folding,
-        open: folding.find((member) => member.row.getAttribute("aria-current") === "page")?.threadId ?? null,
+        open: folding.find((member) => member.row.getAttribute("aria-current") === "page")?.threadId ?? options.groupHandoffs?.openInRoom(roomId) ?? null,
         total: byId ? own.length : totalOf(rowsOfRoom.get(roomId) ?? [], own.length),
         running: own.filter((member) => member.status === "ongoing").length,
         waiting: own.filter((member) => member.status === "warning").length
       });
     }
-    return rooms;
+    return { rooms, idMembers };
+  };
+  const indentOf = (list) => {
+    const base = list.style.getPropertyValue(INDENT_PROPERTY).trim();
+    return base ? `calc(${base} + ${String(LEVEL_PX)}px)` : null;
   };
   const renderMembers = (fold, room, mirrored) => {
     const container = fold.mount.container;
@@ -2256,8 +2462,7 @@ function activateWebGroups(api, options = {}) {
       list.setAttribute("role", "group");
     }
     setAttribute2(list, "aria-label", room.name);
-    const base = room.list.style.getPropertyValue(INDENT_PROPERTY).trim();
-    const indent = base ? `calc(${base} + ${String(LEVEL_PX)}px)` : null;
+    const indent = indentOf(room.list);
     const wrappers = /* @__PURE__ */ new Map();
     fold.natives = /* @__PURE__ */ new Map();
     for (const member of room.members) {
@@ -2279,7 +2484,9 @@ function activateWebGroups(api, options = {}) {
         }
         if (indent) copy.style.setProperty(INDENT_PROPERTY, indent);
         setAttribute2(wrapper, "data-indent", indent ? null : "pad");
-        wrapper.replaceChildren(copy);
+        const previous = wrapper.querySelector(":scope > [data-thread-branch]");
+        if (previous) previous.replaceWith(copy);
+        else wrapper.prepend(copy);
         wrapper.dataset.signature = signature;
       }
       wrappers.set(member.threadId, wrapper);
@@ -2348,13 +2555,21 @@ function activateWebGroups(api, options = {}) {
     set(slot, "--cxh-chevron-x", px(avatarBox.x - layoutOffset(room.avatars).x));
     set(slot, "--cxh-chevron-w", px(avatar.offsetWidth));
     if (fold.wrappers.size === 0) return;
+    const visible = (element) => element.offsetWidth > 0 && element.offsetHeight > 0 && view.getComputedStyle(element).visibility !== "hidden";
+    const anchorOf = (row) => {
+      for (const selector of MEMBER_ANCHOR_SELECTORS)
+        for (const candidate of row.querySelectorAll(selector))
+          if (visible(candidate)) return candidate;
+      return null;
+    };
     const axis = avatarBox.x - box.x + avatar.offsetWidth / 2 + 0.5;
     const avatarBottom = avatarBox.y - box.y + avatar.offsetHeight;
     set(container, "--cxh-group-axis", px(axis));
     let index = 0;
     for (const wrapper of fold.wrappers.values()) {
       const top = layoutOffset(wrapper).y - box.y;
-      const icon = wrapper.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`)?.querySelector(ICON_SELECTOR2);
+      const row = wrapper.firstElementChild?.querySelector(`[${MIRROR_KEY_ATTRIBUTE}]`);
+      const icon = row ? anchorOf(row) : null;
       if (icon) {
         const iconBox = layoutOffset(icon);
         set(wrapper, "--cxh-icon-cy", px(iconBox.y - box.y - top + icon.offsetHeight / 2));
@@ -2413,8 +2628,9 @@ function activateWebGroups(api, options = {}) {
       container.addEventListener(type, (event) => event.stopPropagation(), { signal });
     const memberAt = (target) => {
       const wrapper = closestElement(target, ".cxh-group-member");
+      const copy = wrapper?.firstElementChild ?? null;
       const native = wrapper ? fold.natives.get(wrapper.dataset.thread ?? "") : void 0;
-      return wrapper && native && container.contains(wrapper) ? { wrapper, native } : null;
+      return wrapper && copy && native && container.contains(wrapper) && copy.contains(target) ? { wrapper, copy, native } : null;
     };
     container.addEventListener(
       "click",
@@ -2433,7 +2649,7 @@ function activateWebGroups(api, options = {}) {
         forwardPress(
           view,
           member.wrapper,
-          member.wrapper.firstElementChild,
+          member.copy,
           member.native,
           event.target
         );
@@ -2461,7 +2677,7 @@ function activateWebGroups(api, options = {}) {
         event.stopPropagation();
         forwardMenu(
           view,
-          member.wrapper.firstElementChild,
+          member.copy,
           member.native,
           event.target,
           event.clientX,
@@ -2507,7 +2723,7 @@ function activateWebGroups(api, options = {}) {
     wireArrow(fold);
     return fold;
   };
-  const render = (rooms) => {
+  const render = (rooms, idMembers) => {
     const scope = root.querySelector(SIDEBAR_REGION_SELECTOR);
     const style = scope ? collapseStyle(scope) : "summary";
     const nextMarks = /* @__PURE__ */ new Map();
@@ -2568,12 +2784,47 @@ function activateWebGroups(api, options = {}) {
     for (const element of [...marks.keys()]) if (!nextMarks.has(element)) setMark(element, null);
     for (const [element, mark] of nextMarks) setMark(element, mark);
     mirrors.release(mirrored);
+    if (options.groupHandoffs) {
+      const nextSlots = /* @__PURE__ */ new Map();
+      const orders = /* @__PURE__ */ new Map();
+      for (const { list, roomId, threadId } of idMembers) {
+        let byThread = nextSlots.get(list);
+        if (!byThread) nextSlots.set(list, byThread = /* @__PURE__ */ new Map());
+        const fold = folds.get(roomId);
+        const wrapper = fold && isExpanded(roomId) ? fold.wrappers.get(threadId) ?? null : null;
+        if (fold && wrapper && wrapper.isConnected) {
+          let order = orders.get(roomId);
+          if (!order) orders.set(roomId, order = [...fold.wrappers.keys()]);
+          const index = order.indexOf(threadId);
+          const axis = fold.mount.container.style.getPropertyValue("--cxh-group-axis");
+          byThread.set(threadId, {
+            roomId,
+            wrapper,
+            foldContainer: fold.mount.container,
+            followed: index >= 0 && index < order.length - 1,
+            indent: indentOf(list),
+            revision: `${wrapper.dataset.signature ?? ""}|${axis}`
+          });
+        } else {
+          byThread.set(threadId, {
+            roomId,
+            wrapper: null,
+            foldContainer: null,
+            followed: false,
+            indent: null,
+            revision: ""
+          });
+        }
+      }
+      options.groupHandoffs.publishSlots(nextSlots);
+    }
   };
   const apply = () => {
     scheduled = false;
     rafId = void 0;
     if (disposed || api.signal.aborted) return;
-    render(enabled === true ? plan() ?? [] : []);
+    const planned = enabled === true ? plan() : null;
+    render(planned?.rooms ?? [], planned?.idMembers ?? []);
   };
   const schedule = () => {
     if (disposed || scheduled) return;
@@ -2617,6 +2868,7 @@ function activateWebGroups(api, options = {}) {
     subtree: false
   });
   const stopClaims = options.claims?.subscribe(schedule);
+  const stopOpens = options.groupHandoffs?.subscribeOpens(schedule);
   const setEnabled = (next) => {
     if (disposed || next === enabled) return;
     enabled = next;
@@ -2649,6 +2901,7 @@ function activateWebGroups(api, options = {}) {
     if (disposed) return;
     disposed = true;
     stopClaims?.();
+    stopOpens?.();
     try {
       stopSettings?.();
     } catch {
@@ -2662,6 +2915,7 @@ function activateWebGroups(api, options = {}) {
     for (const fold of [...folds.values()]) disposeFold(fold);
     if (!api.signal.aborted) for (const element of [...marks.keys()]) setMark(element, null);
     marks.clear();
+    options.groupHandoffs?.publishSlots(/* @__PURE__ */ new Map());
   };
   api.track(dispose);
   return dispose;
@@ -2958,9 +3212,10 @@ function activateWebRoleRows(api, options = {}) {
 // src/web/index.ts
 function activate(api) {
   const claims = createThreadClaims();
+  const groupHandoffs = createGroupHandoffBridge();
   const stops = [
-    activateWebHandoffs(api, { onClaims: claims.publish }),
-    activateWebGroups(api, { claims }),
+    activateWebHandoffs(api, { onClaims: claims.publish, groupHandoffs }),
+    activateWebGroups(api, { claims, groupHandoffs }),
     activateWebPath(api),
     activateWebRoleRows(api)
   ];
