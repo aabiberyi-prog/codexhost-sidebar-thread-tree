@@ -2263,6 +2263,7 @@
   var MENU_POLL_MS = 50;
   var MENU_SETTLE_CHECKS = 2;
   var UNREAD_REPLACEMENT_GRACE_MS = 250;
+  var UNREAD_RETRY_DELAYS_MS = [500, 1e3, 2e3, 4e3, 8e3];
   var MAX_REMEMBERED_EXPANDED = 500;
   var PLAIN = { kind: "plain" };
   var SIDEBAR_THREAD_TREE_EXPANDED_KEY = "codexhost.sidebar-thread-tree.expanded.v1";
@@ -2481,10 +2482,13 @@
     let lastTouchedRows = /* @__PURE__ */ new Set();
     let unread = /* @__PURE__ */ new Map();
     let unreadKey = "";
+    let unreadIds = [];
     let currentWatch = null;
     let reportingWatch = null;
     let unreadExpiredForHiding = false;
     let unreadGraceTimer;
+    let unreadRetryTimer;
+    let unreadRetryAttempt = 0;
     let pathColor = "neutral";
     let hideProjectTreesInRecents = false;
     let keptForFocus = false;
@@ -2689,23 +2693,31 @@
         unreadGraceTimer = void 0;
       }
     };
-    const watchUnread = (threadIds) => {
+    const clearUnreadRetryTimer = () => {
+      if (unreadRetryTimer !== void 0) {
+        view.clearTimeout(unreadRetryTimer);
+        unreadRetryTimer = void 0;
+      }
+    };
+    const scheduleUnreadRetry = (entry, key) => {
+      if (disposed || api.signal.aborted || unreadRetryTimer !== void 0 || unreadRetryAttempt >= UNREAD_RETRY_DELAYS_MS.length)
+        return;
+      const delay = UNREAD_RETRY_DELAYS_MS[unreadRetryAttempt];
+      if (delay === void 0) return;
+      unreadRetryAttempt += 1;
+      unreadRetryTimer = view.setTimeout(() => {
+        unreadRetryTimer = void 0;
+        if (disposed || api.signal.aborted || currentWatch !== entry || reportingWatch === entry || unreadKey !== key || unreadIds.length === 0)
+          return;
+        startUnreadWatch(unreadIds, key);
+      }, delay);
+    };
+    const startUnreadWatch = (ids, key) => {
       const threads = api.threads;
       if (!threads.watchUnread || disposed || api.signal.aborted) return;
-      const ids = [...new Set(threadIds)].sort();
-      const key = ids.join("\n");
-      if (key === unreadKey) return;
-      unreadKey = key;
+      clearUnreadRetryTimer();
       if (currentWatch !== reportingWatch) stopWatch(currentWatch);
       currentWatch = null;
-      if (ids.length === 0) {
-        clearUnreadGraceTimer();
-        stopWatch(reportingWatch);
-        reportingWatch = null;
-        unreadExpiredForHiding = false;
-        setUnread(/* @__PURE__ */ new Map());
-        return;
-      }
       const entry = { stop: () => void 0 };
       currentWatch = entry;
       const receive = (snapshot2) => {
@@ -2722,6 +2734,8 @@
         }
         if (entry === currentWatch) {
           clearUnreadGraceTimer();
+          clearUnreadRetryTimer();
+          unreadRetryAttempt = 0;
           if (unreadExpiredForHiding) {
             unreadExpiredForHiding = false;
             if (hideProjectTreesInRecents) scheduleApply();
@@ -2731,18 +2745,22 @@
       };
       try {
         entry.stop = threads.watchUnread(ids, receive);
-        if (currentWatch === entry && reportingWatch !== entry && unreadGraceTimer === void 0 && !unreadExpiredForHiding) {
-          unreadGraceTimer = view.setTimeout(() => {
-            unreadGraceTimer = void 0;
-            if (disposed || api.signal.aborted || currentWatch === reportingWatch) return;
-            if (!unreadExpiredForHiding) {
-              unreadExpiredForHiding = true;
-              if (hideProjectTreesInRecents && snapshot) scheduleApply();
-            }
-          }, UNREAD_REPLACEMENT_GRACE_MS);
+        if (currentWatch === entry && reportingWatch !== entry) {
+          if (unreadGraceTimer === void 0 && !unreadExpiredForHiding) {
+            unreadGraceTimer = view.setTimeout(() => {
+              unreadGraceTimer = void 0;
+              if (disposed || api.signal.aborted || currentWatch === reportingWatch) return;
+              if (!unreadExpiredForHiding) {
+                unreadExpiredForHiding = true;
+                if (hideProjectTreesInRecents && snapshot) scheduleApply();
+              }
+            }, UNREAD_REPLACEMENT_GRACE_MS);
+          }
+          scheduleUnreadRetry(entry, key);
         }
       } catch (error) {
         clearUnreadGraceTimer();
+        clearUnreadRetryTimer();
         if (currentWatch === entry) currentWatch = null;
         if (reportingWatch !== null && !unreadExpiredForHiding) {
           unreadExpiredForHiding = true;
@@ -2750,6 +2768,28 @@
         }
         if (!api.signal.aborted) console.warn("codexhost could not watch unread Threads", error);
       }
+    };
+    const watchUnread = (threadIds) => {
+      const threads = api.threads;
+      if (!threads.watchUnread || disposed || api.signal.aborted) return;
+      const ids = [...new Set(threadIds)].sort();
+      const key = ids.join("\n");
+      if (key === unreadKey) return;
+      unreadKey = key;
+      unreadIds = ids;
+      unreadRetryAttempt = 0;
+      clearUnreadRetryTimer();
+      if (ids.length === 0) {
+        clearUnreadGraceTimer();
+        if (currentWatch !== reportingWatch) stopWatch(currentWatch);
+        currentWatch = null;
+        stopWatch(reportingWatch);
+        reportingWatch = null;
+        unreadExpiredForHiding = false;
+        setUnread(/* @__PURE__ */ new Map());
+        return;
+      }
+      startUnreadWatch(ids, key);
     };
     const apply = () => {
       cancelScheduledApply();
@@ -3150,10 +3190,13 @@
     bindObservers();
     const stopUnreadWatches = () => {
       clearUnreadGraceTimer();
+      clearUnreadRetryTimer();
       stopWatch(currentWatch);
       if (reportingWatch !== currentWatch) stopWatch(reportingWatch);
       currentWatch = null;
       reportingWatch = null;
+      unreadIds = [];
+      unreadRetryAttempt = 0;
       unreadExpiredForHiding = false;
     };
     const applySettings = (values) => {

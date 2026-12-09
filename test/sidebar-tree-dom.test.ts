@@ -6784,4 +6784,103 @@ describe("keeping visible project trees out of Recents", () => {
     await settle();
     expect(oldParentRec.item.querySelector(".cxh-tree-virtual")).not.toBeNull();
   });
+
+  it("retries stalled initial watchUnread with bounded backoff and recovers unread summaries and Recents hiding", async () => {
+    vi.useFakeTimers();
+    try {
+      document.documentElement.lang = "en";
+      const { project, recents } = makeSidebarWithProjectAndRecents("Tasks");
+      const parent = makeListRow(project, "p", "Parent");
+      const child = makeListRow(recents, "c", "Read Child");
+      const picked = settingsStore({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: true });
+      const harness = createHarness({}, { watchUnread: true, storage: picked.storage });
+      await Promise.resolve();
+      harness.setRows([parent.row, child.row]);
+      harness.setTree({
+        revision: 1,
+        truncated: false,
+        parents: { c: "p" },
+        nodes: { p: makeNode(CODEX, "idle", "Parent"), c: makeNode(PI, "idle", "Read Child") },
+      });
+      expect(harness.unreadSubscriptions).toHaveLength(1);
+      // Initial watch only reported unknown (null): collapsed summary has no unread count yet and
+      // Recents keeps child visible as a plain row.
+      expect(parent.item.querySelector(".cxh-tree-summary")?.textContent).toBe("1 child sessions");
+      expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+      expect(child.item.querySelector(".cxh-tree-virtual")).toBeNull();
+
+      // First bounded retry fires at 500ms and stops the stalled initial subscription.
+      vi.advanceTimersByTime(500);
+      expect(harness.unreadSubscriptions).toHaveLength(2);
+      expect(harness.unreadSubscriptions[0]?.stopped).toBe(true);
+      expect(harness.unreadSubscriptions[1]?.stopped).toBe(false);
+
+      // Reporting unread=true recovers the collapsed summary while keeping the unread child visible.
+      harness.pushUnread({ p: false, c: true });
+      vi.advanceTimersByTime(50);
+      expect(parent.item.querySelector(".cxh-tree-summary")?.textContent).toBe(
+        "1 unread · 1 total",
+      );
+      expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+
+      // Once marked read, Recents hides the child and no further retries fire.
+      harness.pushUnread({ p: false, c: false });
+      vi.advanceTimersByTime(20_000);
+      expect(harness.unreadSubscriptions).toHaveLength(2);
+      expect(parent.item.querySelector(".cxh-tree-summary")?.textContent).toBe("1 child sessions");
+      expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+      harness.dispose();
+
+      // Changing Thread ids mid-backoff restarts the retry schedule cleanly, and dispose() cancels
+      // a pending retry timer without opening more subscriptions.
+      const cancelled = createHarness({}, { watchUnread: true, storage: picked.storage });
+      await Promise.resolve();
+      cancelled.setRows([parent.row, child.row]);
+      cancelled.setTree({
+        revision: 1,
+        truncated: false,
+        parents: { c: "p" },
+        nodes: { p: makeNode(CODEX, "idle", "Parent"), c: makeNode(PI, "idle", "Read Child") },
+      });
+      vi.advanceTimersByTime(500);
+      expect(cancelled.unreadSubscriptions).toHaveLength(2);
+      cancelled.setTree({
+        revision: 2,
+        truncated: false,
+        parents: { c: "p", c2: "p" },
+        nodes: {
+          p: makeNode(CODEX, "idle", "Parent"),
+          c: makeNode(PI, "idle", "Read Child"),
+          c2: makeNode(PI, "idle", "Second Child"),
+        },
+      });
+      expect(cancelled.unreadSubscriptions).toHaveLength(3);
+      vi.advanceTimersByTime(500);
+      expect(cancelled.unreadSubscriptions).toHaveLength(4);
+      // Dispose while the 1000ms retry timer is still pending.
+      cancelled.dispose();
+      vi.advanceTimersByTime(60_000);
+      expect(cancelled.unreadSubscriptions).toHaveLength(4);
+      expect(cancelled.unreadSubscriptions.every((sub) => sub.stopped)).toBe(true);
+
+      // A host that never reports booleans stops retrying after the bounded backoff schedule.
+      const stuck = createHarness({}, { watchUnread: true, storage: picked.storage });
+      await Promise.resolve();
+      stuck.setRows([parent.row, child.row]);
+      stuck.setTree({
+        revision: 1,
+        truncated: false,
+        parents: { c: "p" },
+        nodes: { p: makeNode(CODEX, "idle", "Parent"), c: makeNode(PI, "idle", "Read Child") },
+      });
+      vi.advanceTimersByTime(60_000);
+      expect(stuck.unreadSubscriptions).toHaveLength(6);
+      expect(stuck.unreadSubscriptions.slice(0, 5).every((sub) => sub.stopped)).toBe(true);
+      expect(stuck.unreadSubscriptions[5]?.stopped).toBe(false);
+      stuck.dispose();
+      expect(stuck.unreadSubscriptions[5]?.stopped).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

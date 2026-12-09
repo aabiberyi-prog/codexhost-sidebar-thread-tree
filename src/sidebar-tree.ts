@@ -119,6 +119,11 @@ const MENU_POLL_MS = 50;
 const MENU_SETTLE_CHECKS = 2;
 /** How long a previous unread watch's read marks may still hide Recents rows while a replacement watch boots. */
 const UNREAD_REPLACEMENT_GRACE_MS = 250;
+/**
+ * Bounded backoff delays when a newly started `watchUnread` has not reported any boolean yet
+ * (for example when Desktop's loaded-module catalog is still changing during cold startup).
+ */
+const UNREAD_RETRY_DELAYS_MS = [500, 1000, 2000, 4000, 8000] as const;
 const MAX_REMEMBERED_EXPANDED = 500;
 const PLAIN: SidebarThreadTreeRowPlan = { kind: "plain" };
 export const SIDEBAR_THREAD_TREE_EXPANDED_KEY = "codexhost.sidebar-thread-tree.expanded.v1";
@@ -505,12 +510,15 @@ export function activate(
   let unread: ReadonlyMap<string, boolean> = new Map();
   /** The Threads the newest watch covers, sorted and joined. */
   let unreadKey = "";
+  let unreadIds: readonly string[] = [];
   /** The newest watch, and the one whose marks are shown. They differ while a new watch starts. */
   let currentWatch: UnreadWatch | null = null;
   let reportingWatch: UnreadWatch | null = null;
   /** True when a replacement unread watch did not report within the grace window, so old read values stop hiding Recents rows. */
   let unreadExpiredForHiding = false;
   let unreadGraceTimer: number | undefined;
+  let unreadRetryTimer: number | undefined;
+  let unreadRetryAttempt = 0;
   /** The color the way to the open Thread is drawn in, from the extension's settings. */
   let pathColor: PathColor = "neutral";
   /** Whether Recents avoids repeating trees already shown in a visible project list. */
@@ -776,31 +784,46 @@ export function activate(
     }
   };
 
-  /**
-   * Watches Desktop's unread marks of `threadIds`. codexhost reports every Thread as unknown when
-   * a watch starts, so the previous watch keeps the marks until the new one knows something. If
-   * a replacement watch fails to report a boolean within `UNREAD_REPLACEMENT_GRACE_MS` (for
-   * example while Desktop's renderer scope is remounting), old read values stop authorizing hiding
-   * in Recents until a current watch reports again.
-   */
-  const watchUnread = (threadIds: readonly string[]): void => {
+  const clearUnreadRetryTimer = (): void => {
+    if (unreadRetryTimer !== undefined) {
+      view.clearTimeout(unreadRetryTimer);
+      unreadRetryTimer = undefined;
+    }
+  };
+
+  const scheduleUnreadRetry = (entry: UnreadWatch, key: string): void => {
+    if (
+      disposed ||
+      api.signal.aborted ||
+      unreadRetryTimer !== undefined ||
+      unreadRetryAttempt >= UNREAD_RETRY_DELAYS_MS.length
+    )
+      return;
+    const delay = UNREAD_RETRY_DELAYS_MS[unreadRetryAttempt];
+    if (delay === undefined) return;
+    unreadRetryAttempt += 1;
+    unreadRetryTimer = view.setTimeout(() => {
+      unreadRetryTimer = undefined;
+      if (
+        disposed ||
+        api.signal.aborted ||
+        currentWatch !== entry ||
+        reportingWatch === entry ||
+        unreadKey !== key ||
+        unreadIds.length === 0
+      )
+        return;
+      startUnreadWatch(unreadIds, key);
+    }, delay);
+  };
+
+  const startUnreadWatch = (ids: readonly string[], key: string): void => {
     const threads = api.threads;
     if (!threads.watchUnread || disposed || api.signal.aborted) return;
-    const ids = [...new Set(threadIds)].sort();
-    const key = ids.join("\n");
-    if (key === unreadKey) return;
-    unreadKey = key;
+    clearUnreadRetryTimer();
     // A watch that never reported is replaced outright.
     if (currentWatch !== reportingWatch) stopWatch(currentWatch);
     currentWatch = null;
-    if (ids.length === 0) {
-      clearUnreadGraceTimer();
-      stopWatch(reportingWatch);
-      reportingWatch = null;
-      unreadExpiredForHiding = false;
-      setUnread(new Map());
-      return;
-    }
     const entry: UnreadWatch = { stop: () => undefined };
     currentWatch = entry;
     const receive = (snapshot: DesktopThreadUnreadSnapshot): void => {
@@ -818,6 +841,8 @@ export function activate(
       }
       if (entry === currentWatch) {
         clearUnreadGraceTimer();
+        clearUnreadRetryTimer();
+        unreadRetryAttempt = 0;
         if (unreadExpiredForHiding) {
           unreadExpiredForHiding = false;
           if (hideProjectTreesInRecents) scheduleApply();
@@ -827,26 +852,25 @@ export function activate(
     };
     try {
       entry.stop = threads.watchUnread(ids, receive);
-      // Keep one deadline across consecutive replacements until a current watch reports booleans.
-      if (
-        currentWatch === entry &&
-        reportingWatch !== entry &&
-        unreadGraceTimer === undefined &&
-        !unreadExpiredForHiding
-      ) {
-        unreadGraceTimer = view.setTimeout(() => {
-          unreadGraceTimer = undefined;
-          if (disposed || api.signal.aborted || currentWatch === reportingWatch) return;
-          if (!unreadExpiredForHiding) {
-            unreadExpiredForHiding = true;
-            if (hideProjectTreesInRecents && snapshot) scheduleApply();
-          }
-        }, UNREAD_REPLACEMENT_GRACE_MS);
+      if (currentWatch === entry && reportingWatch !== entry) {
+        // Keep one deadline across consecutive replacements until a current watch reports booleans.
+        if (unreadGraceTimer === undefined && !unreadExpiredForHiding) {
+          unreadGraceTimer = view.setTimeout(() => {
+            unreadGraceTimer = undefined;
+            if (disposed || api.signal.aborted || currentWatch === reportingWatch) return;
+            if (!unreadExpiredForHiding) {
+              unreadExpiredForHiding = true;
+              if (hideProjectTreesInRecents && snapshot) scheduleApply();
+            }
+          }, UNREAD_REPLACEMENT_GRACE_MS);
+        }
+        scheduleUnreadRetry(entry, key);
       }
     } catch (error) {
       // The host refused the watch, or is unloading the extension: stop hiding until a later tree
       // change starts a reporting watch.
       clearUnreadGraceTimer();
+      clearUnreadRetryTimer();
       if (currentWatch === entry) currentWatch = null;
       if (reportingWatch !== null && !unreadExpiredForHiding) {
         unreadExpiredForHiding = true;
@@ -854,6 +878,37 @@ export function activate(
       }
       if (!api.signal.aborted) console.warn("codexhost could not watch unread Threads", error);
     }
+  };
+
+  /**
+   * Watches Desktop's unread marks of `threadIds`. codexhost reports every Thread as unknown when
+   * a watch starts, so the previous watch keeps the marks until the new one knows something. If
+   * a watch fails to report a boolean (for example while Desktop's renderer module catalog is
+   * still loading at startup), it retries with bounded backoff; if a replacement watch stalls
+   * past `UNREAD_REPLACEMENT_GRACE_MS`, old read values stop authorizing hiding in Recents until
+   * a current watch reports again.
+   */
+  const watchUnread = (threadIds: readonly string[]): void => {
+    const threads = api.threads;
+    if (!threads.watchUnread || disposed || api.signal.aborted) return;
+    const ids = [...new Set(threadIds)].sort();
+    const key = ids.join("\n");
+    if (key === unreadKey) return;
+    unreadKey = key;
+    unreadIds = ids;
+    unreadRetryAttempt = 0;
+    clearUnreadRetryTimer();
+    if (ids.length === 0) {
+      clearUnreadGraceTimer();
+      if (currentWatch !== reportingWatch) stopWatch(currentWatch);
+      currentWatch = null;
+      stopWatch(reportingWatch);
+      reportingWatch = null;
+      unreadExpiredForHiding = false;
+      setUnread(new Map());
+      return;
+    }
+    startUnreadWatch(ids, key);
   };
 
   const apply = (): void => {
@@ -1376,10 +1431,13 @@ export function activate(
 
   const stopUnreadWatches = (): void => {
     clearUnreadGraceTimer();
+    clearUnreadRetryTimer();
     stopWatch(currentWatch);
     if (reportingWatch !== currentWatch) stopWatch(reportingWatch);
     currentWatch = null;
     reportingWatch = null;
+    unreadIds = [];
+    unreadRetryAttempt = 0;
     unreadExpiredForHiding = false;
   };
 
