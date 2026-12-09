@@ -124,6 +124,17 @@ const UNREAD_REPLACEMENT_GRACE_MS = 250;
  * (for example when Desktop's loaded-module catalog is still changing during cold startup).
  */
 const UNREAD_RETRY_DELAYS_MS = [500, 1000, 2000, 4000, 8000] as const;
+/**
+ * How long a Recents child that just finished a turn (went from running or waiting to idle) keeps
+ * its row, at most, while Desktop's unread mark of that turn has not been reported. The tree can
+ * report the Thread idle before the mark of the turn reaches `watchUnread`, so the read mark from
+ * before the turn would hide the row for a moment, and the unread mark that follows would bring it
+ * back. The row therefore waits for a report that changes the Thread's own mark. A report that
+ * repeats the mark the Thread had when the wait began, as one does for every Thread that did not
+ * change, does not end it. When Desktop's mark did not change the host may send nothing, or only
+ * such reports, so the wait ends here and the mark as it stands decides.
+ */
+export const RECENTS_UNREAD_SETTLE_MS = 2000;
 const MAX_REMEMBERED_EXPANDED = 500;
 const PLAIN: SidebarThreadTreeRowPlan = { kind: "plain" };
 export const SIDEBAR_THREAD_TREE_EXPANDED_KEY = "codexhost.sidebar-thread-tree.expanded.v1";
@@ -270,6 +281,14 @@ interface UnreadWatch {
   stop: () => void;
 }
 
+/** A Recents child that just finished a turn, waiting for Desktop's report of its unread mark. */
+interface UnreadWait {
+  /** The timer that ends the wait, `RECENTS_UNREAD_SETTLE_MS` after it began. */
+  timer: number;
+  /** The Thread's own mark when the wait began: unread, read, or none while it was unknown. */
+  mark: boolean | undefined;
+}
+
 /** Whether Desktop avoids repeating a visible project tree in Recents, from extension settings. */
 export function hideProjectTreesInRecentsOf(values: unknown): boolean {
   return (
@@ -331,14 +350,21 @@ function isProtectedRecentsRow(row: HTMLElement): boolean {
   );
 }
 
+/** What the Recents pass carries over from one pass to the next. */
+interface RecentsMemory {
+  /** The Threads that just finished a turn and whose unread mark has not changed since. */
+  awaitingUnread: ReadonlyMap<string, unknown>;
+}
+
 /**
  * When `hideProjectTreesInRecents` is on and a visible project list in the same sidebar already
  * renders a tree (or handoff group), keeps Recents from drawing a duplicate virtual parent for
  * its delegated descendants when Recents does not natively list any top-level Thread of that
  * group. Confirmed read, idle descendants are hidden; unread (or unknown-unread), running,
  * waiting, open, active, selected, pinned, busy or focused rows stay as their own plain native
- * rows. If keyboard focus is currently inside a virtual Recents tree, replacing that group is
- * deferred until focus leaves so focus is never dropped.
+ * rows, and so does a child that just finished a turn, until its unread mark changes. If
+ * keyboard focus is currently inside a virtual Recents tree, replacing that group is deferred
+ * until focus leaves so focus is never dropped.
  *
  * Returns whether any Recents group or row was kept visible because it holds focus.
  */
@@ -351,6 +377,7 @@ function keepVisibleProjectTreesOutOfRecents(
   current: string | null,
   focus: Element | null,
   inert: SidebarThreadTreeInert,
+  memory: RecentsMemory,
 ): boolean {
   // Visible project groups per confirmed sidebar, mapping group root id -> top-level unit ids.
   const projectGroupsBySidebar = new Map<Element, Map<string, Set<string>>>();
@@ -413,6 +440,7 @@ function keepVisibleProjectTreesOutOfRecents(
       const keepWithoutFocus =
         !row.renderable ||
         unreadExpiredForHiding ||
+        memory.awaitingUnread.has(row.threadId) ||
         row.threadId === current ||
         threads.get(row.threadId)?.status !== "idle" ||
         unread.get(row.threadId) !== false ||
@@ -525,6 +553,15 @@ export function activate(
   let hideProjectTreesInRecents = false;
   /** Whether a Recents row was kept visible on the last pass solely because it held focus. */
   let keptForFocus = false;
+  /** The Threads' statuses on the last pass, to see which just finished a turn. */
+  let lastStatuses: ReadonlyMap<string, SidebarThreadTreeStatus> | null = null;
+  /**
+   * The Threads that just finished a turn while Recents avoids repeating trees, and whose unread
+   * mark has not changed since: the mark each had when its wait began, and the timer that ends the
+   * wait (`RECENTS_UNREAD_SETTLE_MS`). Their Recents rows stay as they are until then. Each wait is
+   * its own: replacing or retrying an unread watch neither ends it nor holds it back.
+   */
+  const awaitingUnread = new Map<string, UnreadWait>();
   let stopSettings: (() => void) | null = null;
   let stopThreadLinks: (() => void) | null = null;
 
@@ -777,6 +814,75 @@ export function activate(
     scheduleApply();
   };
 
+  /** Ends the wait for a Thread's unread mark, whether it is over or no longer needed. */
+  const stopAwaitingUnread = (threadId: string): boolean => {
+    const wait = awaitingUnread.get(threadId);
+    if (wait === undefined) return false;
+    view.clearTimeout(wait.timer);
+    awaitingUnread.delete(threadId);
+    return true;
+  };
+
+  /** Starts the wait, noting the Thread's mark now: a report ends it only by changing that mark. */
+  const awaitUnread = (threadId: string): void => {
+    awaitingUnread.set(threadId, {
+      mark: unread.get(threadId),
+      timer: view.setTimeout(() => {
+        // Nothing changed the mark in time: it decides as it stands, from the next pass on.
+        awaitingUnread.delete(threadId);
+        scheduleApply();
+      }, RECENTS_UNREAD_SETTLE_MS),
+    });
+  };
+
+  /**
+   * Starts the wait for Desktop's unread mark of each Thread that finished a turn, going from
+   * running or waiting to idle, since the last pass, and ends it for one that is not idle any more
+   * or has left the tree. A Thread that was unknown did not finish a turn: on a cold start the host
+   * reports Threads it has not read yet as unknown, then as idle, and no mark follows.
+   */
+  const noteFinishedThreads = (threads: ReadonlyMap<string, SidebarThreadTreeThread>): void => {
+    const before = lastStatuses;
+    const statuses = new Map<string, SidebarThreadTreeStatus>();
+    for (const [threadId, { status }] of threads) {
+      statuses.set(threadId, status);
+      if (status !== "idle") {
+        stopAwaitingUnread(threadId);
+      } else if (before !== null && !awaitingUnread.has(threadId)) {
+        const was = before.get(threadId);
+        if (was === "running" || was === "pending") awaitUnread(threadId);
+      }
+    }
+    for (const threadId of [...awaitingUnread.keys()]) {
+      if (!statuses.has(threadId)) stopAwaitingUnread(threadId);
+    }
+    lastStatuses = statuses;
+  };
+
+  /**
+   * A report ends the wait of a Thread whose own mark it changes, from the mark the Thread had
+   * when the wait began, which may be none. A report that repeats that mark does not: it carries
+   * the marks of Threads that did not change along with one that did. That Thread keeps
+   * waiting, and `RECENTS_UNREAD_SETTLE_MS` ends the wait if its mark never changes.
+   */
+  const settleAwaitedUnread = (known: ReadonlyMap<string, boolean>): void => {
+    if (awaitingUnread.size === 0) return;
+    let settled = false;
+    for (const [threadId, mark] of known) {
+      const wait = awaitingUnread.get(threadId);
+      if (wait !== undefined && wait.mark !== mark)
+        settled = stopAwaitingUnread(threadId) || settled;
+    }
+    if (settled && hideProjectTreesInRecents) scheduleApply();
+  };
+
+  /** Drops the waits for unread marks, as when the setting is turned off. */
+  const forgetRecentsMemory = (): void => {
+    for (const { timer } of awaitingUnread.values()) view.clearTimeout(timer);
+    awaitingUnread.clear();
+    lastStatuses = null;
+  };
+
   const clearUnreadGraceTimer = (): void => {
     if (unreadGraceTimer !== undefined) {
       view.clearTimeout(unreadGraceTimer);
@@ -848,6 +954,10 @@ export function activate(
           if (hideProjectTreesInRecents) scheduleApply();
         }
       }
+      // Only a report with marks gets here: the all-unknown one a new or retried watch starts
+      // with returned above, so replacing a watch never ends a wait early. A report that only
+      // repeats a waiting Thread's old mark does not end its wait either.
+      settleAwaitedUnread(known);
       setUnread(known);
     };
     try {
@@ -995,6 +1105,7 @@ export function activate(
       });
     }
     laidOut = threads;
+    if (hideProjectTreesInRecents) noteFinishedThreads(threads);
     // The open Thread's tree is drawn in the path color, at full strength along this way.
     const way = new Set(
       current === null ? [] : sidebarThreadTreeWay({ parents, threads }, current),
@@ -1034,6 +1145,7 @@ export function activate(
           current,
           root.activeElement,
           inert,
+          { awaitingUnread },
         )
       : false;
     // A tree whose place is a row it cannot be attached to shows nothing in that list, so
@@ -1439,6 +1551,7 @@ export function activate(
     unreadIds = [];
     unreadRetryAttempt = 0;
     unreadExpiredForHiding = false;
+    forgetRecentsMemory();
   };
 
   const applySettings = (values: unknown): void => {
@@ -1451,6 +1564,7 @@ export function activate(
     const nextHideRecents = hideProjectTreesInRecentsOf(values);
     if (nextHideRecents !== hideProjectTreesInRecents) {
       hideProjectTreesInRecents = nextHideRecents;
+      if (!nextHideRecents) forgetRecentsMemory();
       if (snapshot) scheduleApply();
     }
   };

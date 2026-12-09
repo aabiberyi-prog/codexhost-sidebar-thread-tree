@@ -38,6 +38,7 @@ import {
 } from "../src/thread-links.js";
 import {
   HIDE_PROJECT_TREES_IN_RECENTS_SETTING,
+  RECENTS_UNREAD_SETTLE_MS,
   SIDEBAR_THREAD_TREE_EXPANDED_KEY,
   SIDEBAR_THREAD_TREE_HANDOFF_FOLDS_KEY,
   SIDEBAR_THREAD_TREE_MAX_HANDOFF_FOLDS,
@@ -6006,6 +6007,19 @@ describe("keeping Desktop from scrolling to a hidden row", () => {
 });
 
 describe("keeping visible project trees out of Recents", () => {
+  /** The page's own frame callback, so that a spy on `window.requestAnimationFrame` does not count it. */
+  const requestFrame = window.requestAnimationFrame.bind(window);
+  /**
+   * Waits until the passes the extension scheduled before this call have run: two animation
+   * frames, which holds however busy the machine is. `settle` waits a fixed 20 ms instead, which a
+   * loaded machine can overrun before the frame comes.
+   */
+  const afterFrames = async (): Promise<void> => {
+    for (let frame = 0; frame < 2; frame += 1) {
+      await new Promise<void>((resolve) => requestFrame(() => resolve()));
+    }
+  };
+
   function settingsStore(initial: Record<string, unknown>) {
     const listeners = new Set<(values: Record<string, unknown>) => void>();
     let values = { ...initial };
@@ -6882,5 +6896,336 @@ describe("keeping visible project trees out of Recents", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  describe("rows that change while their project tree stays visible", () => {
+    const HIDDEN_MARK = "data-cx-sidebar-thread-tree-hidden";
+    const hiddenIn = (item: HTMLElement): boolean => item.hasAttribute(HIDDEN_MARK);
+
+    /** A visible project list showing the parent `p`, and Recents listing the given children of it. */
+    function mountRecentsChildren(ids: readonly string[] = ["c"]) {
+      const sidebar = makeSidebarWithProjectAndRecents("Tasks");
+      const parent = makeListRow(sidebar.project, "p", "Parent");
+      const rows = new Map<string, ReturnType<typeof makeListRow>>();
+      for (const id of ids) rows.set(id, makeListRow(sidebar.recents, id, `Child ${id}`));
+      const picked = settingsStore({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: true });
+      const harness = createHarness({}, { watchUnread: true, storage: picked.storage });
+      harness.setRows([parent.row, ...[...rows.values()].map(({ row }) => row)]);
+      let revision = 0;
+      /** What the host reports about the tree; a child that is not named is idle. */
+      const setStatuses = (statuses: Record<string, ThreadTreeNode["status"]> = {}) =>
+        harness.setTree({
+          revision: (revision += 1),
+          truncated: false,
+          parents: Object.fromEntries(ids.map((id) => [id, "p"])),
+          nodes: {
+            p: makeNode(CODEX, "idle", "Parent"),
+            ...Object.fromEntries(
+              ids.map((id) => [id, makeNode(PI, statuses[id] ?? "idle", `Child ${id}`)]),
+            ),
+          },
+        });
+      /** Desktop's unread marks: every Thread is read, except those named. */
+      const pushUnread = (marks: Record<string, boolean> = {}) =>
+        harness.pushUnread({
+          p: false,
+          ...Object.fromEntries(ids.map((id) => [id, false])),
+          ...marks,
+        });
+      const itemOf = (id: string): HTMLElement => must(rows.get(id), `the row of ${id}`).item;
+      return { ...sidebar, parent, picked, harness, setStatuses, pushUnread, itemOf };
+    }
+
+    describe("a Recents child that just finished", () => {
+      it("keeps its row until Desktop reports its new unread mark, so the row neither vanishes nor comes back", async () => {
+        const { itemOf, setStatuses, pushUnread } = mountRecentsChildren(["c", "d"]);
+        setStatuses();
+        pushUnread();
+        await afterFrames();
+        // Read and idle: both rows are hidden in Recents.
+        expect(hiddenIn(itemOf("c"))).toBe(true);
+        expect(hiddenIn(itemOf("d"))).toBe(true);
+
+        setStatuses({ c: "running" });
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(false);
+        expect(hiddenIn(itemOf("d"))).toBe(true);
+
+        // The tree reports c idle before Desktop reports the unread mark of that turn. The read
+        // mark from before the turn must not hide the row for the moment until the new one comes.
+        setStatuses();
+        expect(hiddenIn(itemOf("c"))).toBe(false);
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(false);
+        expect(itemOf("c").querySelector(".cxh-tree-virtual")).toBeNull();
+        // d did not just finish: it still follows its read mark.
+        expect(hiddenIn(itemOf("d"))).toBe(true);
+
+        // The new mark arrives: unread, so the row stays where it was.
+        pushUnread({ c: true });
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(false);
+        expect(hiddenIn(itemOf("d"))).toBe(true);
+      });
+
+      it("ends the wait when its own mark changes: read hides the row at once, unread keeps it", async () => {
+        const { itemOf, setStatuses, pushUnread } = mountRecentsChildren(["c", "d"]);
+        setStatuses();
+        pushUnread({ c: true, d: true });
+        await afterFrames();
+        // Both were unread, so both rows are shown.
+        expect(hiddenIn(itemOf("c"))).toBe(false);
+        expect(hiddenIn(itemOf("d"))).toBe(false);
+        setStatuses({ c: "running", d: "running" });
+        await afterFrames();
+        setStatuses();
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(false);
+        expect(hiddenIn(itemOf("d"))).toBe(false);
+
+        // d's mark changes to read, and c's stays unread: only d's wait ends, and d is hidden at once.
+        pushUnread({ c: true, d: false });
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(false);
+        expect(hiddenIn(itemOf("d"))).toBe(true);
+      });
+
+      it("keeps waiting for a Thread whose own mark did not change when a report carries its old mark along with another Thread's change", async () => {
+        const { itemOf, setStatuses, pushUnread } = mountRecentsChildren(["c1", "c2"]);
+        setStatuses();
+        pushUnread();
+        await afterFrames();
+        expect(hiddenIn(itemOf("c1"))).toBe(true);
+        expect(hiddenIn(itemOf("c2"))).toBe(true);
+        setStatuses({ c1: "running", c2: "running" });
+        await afterFrames();
+        // Both finish, each with the read mark it had before the turn.
+        setStatuses();
+        expect(hiddenIn(itemOf("c1"))).toBe(false);
+        expect(hiddenIn(itemOf("c2"))).toBe(false);
+
+        // Only c1's mark changes. The report names c2 as well, with the mark it already had:
+        // that is not c2's new mark, so c2 keeps waiting and its row stays.
+        pushUnread({ c1: true, c2: false });
+        await afterFrames();
+        expect(hiddenIn(itemOf("c1"))).toBe(false);
+        expect(hiddenIn(itemOf("c2"))).toBe(false);
+        // c2's own mark changes too: the wait ends, and unread keeps the row.
+        pushUnread({ c1: true, c2: true });
+        await afterFrames();
+        expect(hiddenIn(itemOf("c1"))).toBe(false);
+        expect(hiddenIn(itemOf("c2"))).toBe(false);
+      });
+
+      it("lets a Thread whose own mark never changes wait out RECENTS_UNREAD_SETTLE_MS, whatever the reports carry", async () => {
+        vi.useFakeTimers();
+        try {
+          const { itemOf, harness, setStatuses, pushUnread } = mountRecentsChildren(["c1", "c2"]);
+          await Promise.resolve();
+          setStatuses();
+          pushUnread();
+          vi.advanceTimersByTime(50);
+          expect(hiddenIn(itemOf("c2"))).toBe(true);
+          setStatuses({ c1: "running", c2: "running" });
+          vi.advanceTimersByTime(50);
+          setStatuses();
+          const finishedAt = Date.now();
+          expect(hiddenIn(itemOf("c2"))).toBe(false);
+
+          // c1's mark changes and c2's stays read. Later reports, one for another Thread's change
+          // included, keep carrying c2's old mark.
+          pushUnread({ c1: true, c2: false });
+          vi.advanceTimersByTime(50);
+          expect(hiddenIn(itemOf("c1"))).toBe(false);
+          expect(hiddenIn(itemOf("c2"))).toBe(false);
+          harness.pushUnread({ p: true, c1: true, c2: false });
+          vi.advanceTimersByTime(RECENTS_UNREAD_SETTLE_MS - (Date.now() - finishedAt) - 100);
+          expect(hiddenIn(itemOf("c2"))).toBe(false);
+          // The limit ends c2's wait, and its mark as it stands (read) hides the row. c1 stays: unread.
+          vi.advanceTimersByTime(100 + 50);
+          expect(hiddenIn(itemOf("c2"))).toBe(true);
+          expect(hiddenIn(itemOf("c1"))).toBe(false);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("ends the wait at the first mark when Desktop did not know the Thread's mark before", async () => {
+        const { itemOf, harness, setStatuses, pushUnread } = mountRecentsChildren(["c"]);
+        setStatuses({ c: "running" });
+        // Desktop reports the parent only: c's mark is unknown, so its row is shown.
+        harness.pushUnread({ p: false });
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(false);
+        setStatuses();
+        expect(hiddenIn(itemOf("c"))).toBe(false);
+
+        // Any mark is a change from none: the wait ends, and the mark (read) hides the row.
+        pushUnread();
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(true);
+      });
+
+      it("does not wait for a Thread that was unknown and becomes idle: that is not a turn that just ended", async () => {
+        const { itemOf, setStatuses, pushUnread } = mountRecentsChildren(["c"]);
+        // The host has not read c yet (unknown) while Desktop already reports it read.
+        setStatuses({ c: "unknown" });
+        pushUnread();
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(false);
+
+        // The host reads c and reports it idle, as on a cold start: read and idle, so the rules
+        // hide the row at once instead of keeping it for a mark that is not coming.
+        setStatuses();
+        expect(hiddenIn(itemOf("c"))).toBe(true);
+      });
+
+      it("falls back to the last unread mark when none is reported within RECENTS_UNREAD_SETTLE_MS, and lays out again by itself", async () => {
+        vi.useFakeTimers();
+        try {
+          const { itemOf, setStatuses, pushUnread } = mountRecentsChildren(["c"]);
+          await Promise.resolve();
+          setStatuses();
+          pushUnread();
+          vi.advanceTimersByTime(50);
+          expect(hiddenIn(itemOf("c"))).toBe(true);
+
+          setStatuses({ c: "running" });
+          vi.advanceTimersByTime(50);
+          expect(hiddenIn(itemOf("c"))).toBe(false);
+
+          // The host sends nothing more: Desktop's mark did not change.
+          setStatuses();
+          vi.advanceTimersByTime(RECENTS_UNREAD_SETTLE_MS - 100);
+          expect(hiddenIn(itemOf("c"))).toBe(false);
+          // The wait ends by itself, and the old mark (read) decides, with no other change to prompt a pass.
+          vi.advanceTimersByTime(100 + 50);
+          expect(hiddenIn(itemOf("c"))).toBe(true);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it.each([
+        { mark: true, hidden: false },
+        { mark: false, hidden: true },
+      ])(
+        "is neither released early nor kept for good when a stalled unread watch is replaced and retried (reported unread=$mark)",
+        async ({ mark, hidden }) => {
+          vi.useFakeTimers();
+          try {
+            const { itemOf, harness, setStatuses, pushUnread } = mountRecentsChildren(["c"]);
+            await Promise.resolve();
+            setStatuses();
+            pushUnread();
+            vi.advanceTimersByTime(50);
+            expect(hiddenIn(itemOf("c"))).toBe(true);
+            setStatuses({ c: "running" });
+            vi.advanceTimersByTime(50);
+            setStatuses();
+            const finishedAt = Date.now();
+            expect(hiddenIn(itemOf("c"))).toBe(false);
+            const watches = harness.unreadSubscriptions.length;
+
+            // A new Thread joins the tree, so a replacement unread watch starts and stays silent.
+            harness.setTree({
+              revision: 10,
+              truncated: false,
+              parents: { c: "p", e: "p" },
+              nodes: {
+                p: makeNode(CODEX, "idle", "Parent"),
+                c: makeNode(PI, "idle", "Child c"),
+                e: makeNode(PI, "idle", "Child e"),
+              },
+            });
+            expect(harness.unreadSubscriptions).toHaveLength(watches + 1);
+            // The grace window ends and the silent watch is retried; c's row is not hidden meanwhile.
+            vi.advanceTimersByTime(250 + 50);
+            expect(hiddenIn(itemOf("c"))).toBe(false);
+            vi.advanceTimersByTime(500);
+            expect(harness.unreadSubscriptions).toHaveLength(watches + 2);
+            expect(hiddenIn(itemOf("c"))).toBe(false);
+
+            // The retried watch reports. A changed mark (unread) ends the wait and keeps the row.
+            // A mark that repeats the old one (read) does not: the limit ends the wait instead.
+            harness.pushUnread({ p: false, c: mark, e: false });
+            vi.advanceTimersByTime(50);
+            expect(hiddenIn(itemOf("c"))).toBe(false);
+            vi.advanceTimersByTime(RECENTS_UNREAD_SETTLE_MS - (Date.now() - finishedAt) - 100);
+            expect(hiddenIn(itemOf("c"))).toBe(false);
+            vi.advanceTimersByTime(100 + 50);
+            expect(hiddenIn(itemOf("c"))).toBe(hidden);
+            // Nothing is left to prompt another pass later.
+            vi.advanceTimersByTime(RECENTS_UNREAD_SETTLE_MS * 2);
+            expect(hiddenIn(itemOf("c"))).toBe(hidden);
+          } finally {
+            vi.useRealTimers();
+          }
+        },
+      );
+
+      it("waits only for a Thread that goes from running or waiting to idle, and stops when it runs again or the setting is turned off", async () => {
+        const set = vi.spyOn(window, "setTimeout");
+        const clear = vi.spyOn(window, "clearTimeout");
+        try {
+          const { picked, setStatuses, pushUnread } = mountRecentsChildren(["c", "d", "u"]);
+          setStatuses();
+          pushUnread();
+          await afterFrames();
+          const waits = (): unknown[] =>
+            set.mock.calls.flatMap(([, delay], index) =>
+              delay === RECENTS_UNREAD_SETTLE_MS ? [set.mock.results[index]?.value] : [],
+            );
+          const cleared = (timer: unknown): boolean =>
+            clear.mock.calls.some(([handle]) => handle === timer);
+          // Nothing has finished, and a Thread that is not idle is not waited for.
+          expect(waits()).toHaveLength(0);
+          setStatuses({ c: "running", d: "waiting", u: "unknown" });
+          await afterFrames();
+          expect(waits()).toHaveLength(0);
+
+          // c was running and d was waiting for the user, so each just finished. u was unknown: it
+          // is not a turn that ended, so it starts no wait.
+          setStatuses();
+          const timers = waits();
+          expect(timers).toHaveLength(2);
+          expect(timers.some(cleared)).toBe(false);
+          // c runs again: its wait is over and d's goes on.
+          setStatuses({ c: "running" });
+          expect(timers.filter(cleared)).toHaveLength(1);
+          // Turning the setting off drops what is left.
+          picked.save({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: false });
+          await afterFrames();
+          expect(timers.every(cleared)).toBe(true);
+        } finally {
+          clear.mockRestore();
+          set.mockRestore();
+        }
+      });
+
+      it("clears the wait when the extension stops", async () => {
+        const set = vi.spyOn(window, "setTimeout");
+        const clear = vi.spyOn(window, "clearTimeout");
+        try {
+          const { harness, itemOf, setStatuses, pushUnread } = mountRecentsChildren(["c"]);
+          setStatuses();
+          pushUnread();
+          await afterFrames();
+          setStatuses({ c: "running" });
+          await afterFrames();
+          setStatuses();
+          const index = set.mock.calls.findIndex(([, delay]) => delay === RECENTS_UNREAD_SETTLE_MS);
+          expect(index).toBeGreaterThanOrEqual(0);
+          const timer = set.mock.results[index]?.value;
+          expect(clear.mock.calls.some(([handle]) => handle === timer)).toBe(false);
+          harness.stopActivate();
+          expect(clear.mock.calls.some(([handle]) => handle === timer)).toBe(true);
+          expect(hiddenIn(itemOf("c"))).toBe(false);
+        } finally {
+          clear.mockRestore();
+          set.mockRestore();
+        }
+      });
+    });
   });
 });

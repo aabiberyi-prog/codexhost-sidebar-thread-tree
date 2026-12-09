@@ -2264,6 +2264,7 @@
   var MENU_SETTLE_CHECKS = 2;
   var UNREAD_REPLACEMENT_GRACE_MS = 250;
   var UNREAD_RETRY_DELAYS_MS = [500, 1e3, 2e3, 4e3, 8e3];
+  var RECENTS_UNREAD_SETTLE_MS = 2e3;
   var MAX_REMEMBERED_EXPANDED = 500;
   var PLAIN = { kind: "plain" };
   var SIDEBAR_THREAD_TREE_EXPANDED_KEY = "codexhost.sidebar-thread-tree.expanded.v1";
@@ -2374,7 +2375,7 @@
     const scope = row.closest('[role="listitem"]') ?? row;
     return row.matches(KEEP_IN_RECENTS_ROW_SELECTOR) || scope.matches(KEEP_IN_RECENTS_ROW_SELECTOR) || scope.querySelector(BUSY_DESCENDANT_SELECTOR) !== null;
   }
-  function keepVisibleProjectTreesOutOfRecents(rows, plans, threads, unread, unreadExpiredForHiding, current, focus, inert) {
+  function keepVisibleProjectTreesOutOfRecents(rows, plans, threads, unread, unreadExpiredForHiding, current, focus, inert, memory) {
     const projectGroupsBySidebar = /* @__PURE__ */ new Map();
     for (const row of rows) {
       const plan = plans.get(row.key);
@@ -2418,7 +2419,7 @@
         continue;
       }
       for (const row of groupRows) {
-        const keepWithoutFocus = !row.renderable || unreadExpiredForHiding || row.threadId === current || threads.get(row.threadId)?.status !== "idle" || unread.get(row.threadId) !== false || isProtectedRecentsRow(row.element);
+        const keepWithoutFocus = !row.renderable || unreadExpiredForHiding || memory.awaitingUnread.has(row.threadId) || row.threadId === current || threads.get(row.threadId)?.status !== "idle" || unread.get(row.threadId) !== false || isProtectedRecentsRow(row.element);
         if (keepWithoutFocus) {
           plans.set(row.key, PLAIN);
           continue;
@@ -2492,6 +2493,8 @@
     let pathColor = "neutral";
     let hideProjectTreesInRecents = false;
     let keptForFocus = false;
+    let lastStatuses = null;
+    const awaitingUnread = /* @__PURE__ */ new Map();
     let stopSettings = null;
     let stopThreadLinks = null;
     const saveExpanded = () => {
@@ -2687,6 +2690,54 @@
       unread = next;
       scheduleApply();
     };
+    const stopAwaitingUnread = (threadId) => {
+      const wait = awaitingUnread.get(threadId);
+      if (wait === void 0) return false;
+      view.clearTimeout(wait.timer);
+      awaitingUnread.delete(threadId);
+      return true;
+    };
+    const awaitUnread = (threadId) => {
+      awaitingUnread.set(threadId, {
+        mark: unread.get(threadId),
+        timer: view.setTimeout(() => {
+          awaitingUnread.delete(threadId);
+          scheduleApply();
+        }, RECENTS_UNREAD_SETTLE_MS)
+      });
+    };
+    const noteFinishedThreads = (threads) => {
+      const before = lastStatuses;
+      const statuses = /* @__PURE__ */ new Map();
+      for (const [threadId, { status }] of threads) {
+        statuses.set(threadId, status);
+        if (status !== "idle") {
+          stopAwaitingUnread(threadId);
+        } else if (before !== null && !awaitingUnread.has(threadId)) {
+          const was = before.get(threadId);
+          if (was === "running" || was === "pending") awaitUnread(threadId);
+        }
+      }
+      for (const threadId of [...awaitingUnread.keys()]) {
+        if (!statuses.has(threadId)) stopAwaitingUnread(threadId);
+      }
+      lastStatuses = statuses;
+    };
+    const settleAwaitedUnread = (known) => {
+      if (awaitingUnread.size === 0) return;
+      let settled = false;
+      for (const [threadId, mark] of known) {
+        const wait = awaitingUnread.get(threadId);
+        if (wait !== void 0 && wait.mark !== mark)
+          settled = stopAwaitingUnread(threadId) || settled;
+      }
+      if (settled && hideProjectTreesInRecents) scheduleApply();
+    };
+    const forgetRecentsMemory = () => {
+      for (const { timer } of awaitingUnread.values()) view.clearTimeout(timer);
+      awaitingUnread.clear();
+      lastStatuses = null;
+    };
     const clearUnreadGraceTimer = () => {
       if (unreadGraceTimer !== void 0) {
         view.clearTimeout(unreadGraceTimer);
@@ -2741,6 +2792,7 @@
             if (hideProjectTreesInRecents) scheduleApply();
           }
         }
+        settleAwaitedUnread(known);
         setUnread(known);
       };
       try {
@@ -2857,6 +2909,7 @@
         });
       }
       laidOut = threads;
+      if (hideProjectTreesInRecents) noteFinishedThreads(threads);
       const way = new Set(
         current === null ? [] : sidebarThreadTreeWay({ parents, threads }, current)
       );
@@ -2890,7 +2943,8 @@
         unreadExpiredForHiding,
         current,
         root.activeElement,
-        inert
+        inert,
+        { awaitingUnread }
       ) : false;
       const broken = /* @__PURE__ */ new Set();
       for (const row of planned) {
@@ -3198,6 +3252,7 @@
       unreadIds = [];
       unreadRetryAttempt = 0;
       unreadExpiredForHiding = false;
+      forgetRecentsMemory();
     };
     const applySettings = (values) => {
       if (disposed || api.signal.aborted) return;
@@ -3209,6 +3264,7 @@
       const nextHideRecents = hideProjectTreesInRecentsOf(values);
       if (nextHideRecents !== hideProjectTreesInRecents) {
         hideProjectTreesInRecents = nextHideRecents;
+        if (!nextHideRecents) forgetRecentsMemory();
         if (snapshot) scheduleApply();
       }
     };
