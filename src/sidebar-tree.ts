@@ -92,7 +92,10 @@ const TITLE_ATTRIBUTE = "data-app-action-sidebar-thread-title";
 const OPEN_ROW_SELECTOR = `[${ACTIVE_ATTRIBUTE}="true"]`;
 const KEEP_IN_RECENTS_ROW_SELECTOR = `[aria-busy="true"], [${SELECTED_ATTRIBUTE}="true"], [${PINNED_ATTRIBUTE}="true"]`;
 const BUSY_DESCENDANT_SELECTOR = '[aria-busy="true"], [role="progressbar"]';
-/** Attributes observed only for Recents deduplication; ignored while the setting is off. */
+/**
+ * Attributes observed only for Recents deduplication. The sidebar observer watches them only while
+ * the setting is on, and is bound again when the setting changes.
+ */
 const RECENTS_DEDUP_ATTRIBUTES = new Set([
   SELECTED_ATTRIBUTE,
   PINNED_ATTRIBUTE,
@@ -1333,6 +1336,7 @@ export function activate(
     }
   };
 
+  /** What the sidebar observer watched before Recents deduplication existed. */
   const BASE_SIDEBAR_ATTRIBUTE_FILTER = [
     ACTIVE_ATTRIBUTE,
     TITLE_ATTRIBUTE,
@@ -1340,16 +1344,10 @@ export function activate(
     "data-app-action-sidebar-project-collapsed",
     "data-app-action-sidebar-section-collapsed",
   ];
-  const SIDEBAR_ATTRIBUTE_FILTER = [
+  /** The same, plus what Recents deduplication reads, while the setting is on. */
+  const RECENTS_DEDUP_ATTRIBUTE_FILTER = [
     ...BASE_SIDEBAR_ATTRIBUTE_FILTER,
-    SELECTED_ATTRIBUTE,
-    PINNED_ATTRIBUTE,
-    "aria-busy",
-    SECTION_HEADING_ATTRIBUTE,
-    "hidden",
-    "aria-hidden",
-    "role",
-    "inert",
+    ...RECENTS_DEDUP_ATTRIBUTES,
   ];
   const FALLBACK_ATTRIBUTE_FILTER = [...BASE_SIDEBAR_ATTRIBUTE_FILTER, COMPOSER_THREAD_ATTRIBUTE];
 
@@ -1364,6 +1362,8 @@ export function activate(
       mutation.attributeName !== null &&
       RECENTS_DEDUP_ATTRIBUTES.has(mutation.attributeName)
     ) {
+      // The observer is bound without these attributes while the setting is off; this only
+      // guards against a record of one that still reaches it.
       if (!hideProjectTreesInRecents) return false;
       // Ignore `inert` mutations written by `createSidebarThreadTreeInert`; let host-owned `inert`
       // on project wrappers or listitems trigger a pass.
@@ -1532,7 +1532,10 @@ export function activate(
       for (const sidebar of sidebars) {
         sidebarObserver.observe(sidebar, {
           attributes: true,
-          attributeFilter: SIDEBAR_ATTRIBUTE_FILTER,
+          // The attributes only Recents deduplication reads are watched while the setting is on.
+          attributeFilter: hideProjectTreesInRecents
+            ? RECENTS_DEDUP_ATTRIBUTE_FILTER
+            : BASE_SIDEBAR_ATTRIBUTE_FILTER,
           childList: true,
           subtree: true,
         });
@@ -1608,6 +1611,9 @@ export function activate(
     if (nextHideRecents !== hideProjectTreesInRecents) {
       hideProjectTreesInRecents = nextHideRecents;
       if (!nextHideRecents) forgetRecentsMemory();
+      // What the sidebar observer watches depends on the setting, so it is bound again. A pass
+      // follows, for a change the old observer had not delivered yet.
+      bindObservers();
       if (snapshot) scheduleApply();
     }
   };

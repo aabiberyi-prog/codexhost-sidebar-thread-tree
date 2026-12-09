@@ -3081,16 +3081,9 @@
       "data-app-action-sidebar-project-collapsed",
       "data-app-action-sidebar-section-collapsed"
     ];
-    const SIDEBAR_ATTRIBUTE_FILTER = [
+    const RECENTS_DEDUP_ATTRIBUTE_FILTER = [
       ...BASE_SIDEBAR_ATTRIBUTE_FILTER,
-      SELECTED_ATTRIBUTE2,
-      PINNED_ATTRIBUTE,
-      "aria-busy",
-      SECTION_HEADING_ATTRIBUTE,
-      "hidden",
-      "aria-hidden",
-      "role",
-      "inert"
+      ...RECENTS_DEDUP_ATTRIBUTES
     ];
     const FALLBACK_ATTRIBUTE_FILTER = [...BASE_SIDEBAR_ATTRIBUTE_FILTER, COMPOSER_THREAD_ATTRIBUTE];
     const isSidebarMutationRelevant = (mutation, attached) => {
@@ -3218,7 +3211,8 @@
         for (const sidebar of sidebars) {
           sidebarObserver.observe(sidebar, {
             attributes: true,
-            attributeFilter: SIDEBAR_ATTRIBUTE_FILTER,
+            // The attributes only Recents deduplication reads are watched while the setting is on.
+            attributeFilter: hideProjectTreesInRecents ? RECENTS_DEDUP_ATTRIBUTE_FILTER : BASE_SIDEBAR_ATTRIBUTE_FILTER,
             childList: true,
             subtree: true
           });
@@ -3285,6 +3279,7 @@
       if (nextHideRecents !== hideProjectTreesInRecents) {
         hideProjectTreesInRecents = nextHideRecents;
         if (!nextHideRecents) forgetRecentsMemory();
+        bindObservers();
         if (snapshot) scheduleApply();
       }
     };

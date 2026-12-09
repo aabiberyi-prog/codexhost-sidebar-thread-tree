@@ -7349,5 +7349,125 @@ describe("keeping visible project trees out of Recents", () => {
         },
       );
     });
+
+    describe("the attributes the sidebar observer watches", () => {
+      /** What the observer watched before the setting existed. */
+      const BASE_ATTRIBUTES = [
+        "data-app-action-sidebar-thread-active",
+        "data-app-action-sidebar-thread-title",
+        "data-codexhost-sidebar-agent-icon",
+        "data-app-action-sidebar-project-collapsed",
+        "data-app-action-sidebar-section-collapsed",
+      ];
+      /** Read only to keep project trees out of Recents. */
+      const RECENTS_ONLY_ATTRIBUTES = [
+        "data-app-action-sidebar-thread-selected",
+        "data-app-action-sidebar-thread-pinned",
+        "aria-busy",
+        "data-app-action-sidebar-section-heading",
+        "hidden",
+        "aria-hidden",
+        "role",
+        "inert",
+      ];
+      const sorted = (names: readonly string[] | undefined): string[] => [...(names ?? [])].sort();
+      /** The attribute filter of each call that started watching the rows of `target` and below. */
+      const filtersOf = (
+        observe: { mock: { calls: ReadonlyArray<readonly unknown[]> } },
+        target: Element,
+      ): string[][] =>
+        observe.mock.calls
+          .map((call) => call as [Node, MutationObserverInit | undefined])
+          .filter(([node, options]) => node === target && options?.subtree && options.childList)
+          .map(([, options]) => options?.attributeFilter ?? []);
+
+      it("watches the Recents-only attributes only while the setting is on, and rebinds once for each change of it", async () => {
+        const observe = vi.spyOn(MutationObserver.prototype, "observe");
+        const frame = vi.spyOn(window, "requestAnimationFrame");
+        try {
+          const { scroll, project, recents } = makeSidebarWithProjectAndRecents("Tasks");
+          const parent = makeListRow(project, "p", "Parent");
+          const child = makeListRow(recents, "c", "Child");
+          const picked = settingsStore({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: false });
+          const harness = createHarness({}, { watchUnread: true, storage: picked.storage });
+          harness.setRows([parent.row, child.row]);
+          harness.setTree({
+            revision: 1,
+            truncated: false,
+            parents: { c: "p" },
+            nodes: { p: makeNode(CODEX, "idle", "Parent"), c: makeNode(PI, "idle", "Child") },
+          });
+          harness.pushUnread({ p: false, c: false });
+          await afterFrames();
+
+          // Off: exactly what the observer watched before the setting existed.
+          const off = filtersOf(observe, scroll);
+          expect(off.at(-1)).toEqual(BASE_ATTRIBUTES);
+          // An attribute that only Recents needs does not even reach the observer.
+          frame.mockClear();
+          child.row.element.setAttribute("aria-busy", "true");
+          await afterFrames();
+          expect(frame).not.toHaveBeenCalled();
+          child.row.element.removeAttribute("aria-busy");
+          await afterFrames();
+
+          // On: rebound once, with the Recents-only attributes added, and effective at once.
+          picked.save({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: true });
+          await afterFrames();
+          const on = filtersOf(observe, scroll);
+          expect(on).toHaveLength(off.length + 1);
+          expect(sorted(on.at(-1))).toEqual(sorted([...BASE_ATTRIBUTES, ...RECENTS_ONLY_ATTRIBUTES]));
+          expect(hiddenIn(child.item)).toBe(true);
+          child.row.element.setAttribute("aria-busy", "true");
+          await afterFrames();
+          expect(hiddenIn(child.item)).toBe(false);
+          child.row.element.removeAttribute("aria-busy");
+          await afterFrames();
+          expect(hiddenIn(child.item)).toBe(true);
+
+          // Off again: rebound once more, back to what it was.
+          picked.save({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: false });
+          await afterFrames();
+          const offAgain = filtersOf(observe, scroll);
+          expect(offAgain).toHaveLength(off.length + 2);
+          expect(offAgain.at(-1)).toEqual(BASE_ATTRIBUTES);
+          frame.mockClear();
+          child.row.element.setAttribute("aria-busy", "true");
+          await afterFrames();
+          expect(frame).not.toHaveBeenCalled();
+        } finally {
+          frame.mockRestore();
+          observe.mockRestore();
+        }
+      });
+
+      it("binds a sidebar that mounts after the extension starts with the setting as it is then", async () => {
+        const observe = vi.spyOn(MutationObserver.prototype, "observe");
+        try {
+          const picked = settingsStore({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: true });
+          createHarness({}, { watchUnread: true, storage: picked.storage });
+          await afterFrames();
+          // No sidebar yet: the document is watched for one, as before the setting existed.
+          const documentWatches = observe.mock.calls
+            .map((call) => call as [Node, MutationObserverInit | undefined])
+            .filter(
+              ([node, options]) =>
+                node === document.documentElement && options?.subtree && options.childList,
+            );
+          expect(documentWatches.at(-1)?.[1]?.attributeFilter).toEqual([
+            ...BASE_ATTRIBUTES,
+            "data-above-composer-conversation-id",
+          ]);
+
+          const { scroll } = makeSidebarWithProjectAndRecents("Tasks");
+          await afterFrames();
+          expect(sorted(filtersOf(observe, scroll).at(-1))).toEqual(
+            sorted([...BASE_ATTRIBUTES, ...RECENTS_ONLY_ATTRIBUTES]),
+          );
+        } finally {
+          observe.mockRestore();
+        }
+      });
+    });
   });
 });
