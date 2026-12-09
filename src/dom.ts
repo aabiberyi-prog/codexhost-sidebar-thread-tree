@@ -469,6 +469,12 @@ function setMark(
 export interface SidebarThreadTreeInert {
   /** Makes what is hidden under `scopes` inert, and lifts it from everything else this made inert. */
   sync(scopes: Iterable<ParentNode>): void;
+  /** Whether `element` currently carries `inert` placed by this reconciler. */
+  owns(element: Element): boolean;
+  /** Consumes one pending self-triggered `inert` mutation recorded for `element`, if any. */
+  consumeSelfMutation(element: Element): boolean;
+  /** Clears pending self-triggered `inert` mutation records (e.g. when disconnecting observers). */
+  clearSelfMutations(): void;
   /** Lifts `inert` from every element this made inert. */
   release(): void;
 }
@@ -488,6 +494,21 @@ export function createSidebarThreadTreeInert(apiId: string): SidebarThreadTreeIn
     `[${markAttribute(apiId, "anchor")}] > :not(.${SIDEBAR_TREE_VIRTUAL_CLASS})`,
   ].join(", ");
   const owned = new Set<Element>();
+  const selfMutated = new Map<Element, number>();
+  let clearScheduled = false;
+  const recordSelfMutation = (element: Element): void => {
+    selfMutated.set(element, (selfMutated.get(element) ?? 0) + 1);
+    if (clearScheduled) return;
+    clearScheduled = true;
+    // MutationObserver callbacks run on the first microtask turn; clear on the next turn so
+    // un-observed mutations never leave stale entries.
+    queueMicrotask(() => {
+      queueMicrotask(() => {
+        clearScheduled = false;
+        selfMutated.clear();
+      });
+    });
+  };
   return {
     sync(scopes) {
       const hidden = new Set<Element>();
@@ -496,18 +517,42 @@ export function createSidebarThreadTreeInert(apiId: string): SidebarThreadTreeIn
       for (const element of owned) {
         if (hidden.has(element)) continue;
         owned.delete(element);
-        element.removeAttribute("inert");
+        if (element.hasAttribute("inert")) {
+          recordSelfMutation(element);
+          element.removeAttribute("inert");
+        }
       }
       for (const element of hidden) {
         if (!owned.has(element)) {
           if (element.hasAttribute("inert")) continue;
           owned.add(element);
         }
-        if (!element.hasAttribute("inert")) element.setAttribute("inert", "");
+        if (!element.hasAttribute("inert")) {
+          recordSelfMutation(element);
+          element.setAttribute("inert", "");
+        }
       }
     },
+    owns(element) {
+      return owned.has(element);
+    },
+    consumeSelfMutation(element) {
+      const count = selfMutated.get(element);
+      if (!count) return false;
+      if (count <= 1) selfMutated.delete(element);
+      else selfMutated.set(element, count - 1);
+      return true;
+    },
+    clearSelfMutations() {
+      selfMutated.clear();
+    },
     release() {
-      for (const element of owned) element.removeAttribute("inert");
+      for (const element of owned) {
+        if (element.hasAttribute("inert")) {
+          recordSelfMutation(element);
+          element.removeAttribute("inert");
+        }
+      }
       owned.clear();
     },
   };

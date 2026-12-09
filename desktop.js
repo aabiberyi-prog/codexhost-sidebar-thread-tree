@@ -1201,6 +1201,19 @@
       `[${markAttribute(apiId, "anchor")}] > :not(.${SIDEBAR_TREE_VIRTUAL_CLASS})`
     ].join(", ");
     const owned = /* @__PURE__ */ new Set();
+    const selfMutated = /* @__PURE__ */ new Map();
+    let clearScheduled = false;
+    const recordSelfMutation = (element) => {
+      selfMutated.set(element, (selfMutated.get(element) ?? 0) + 1);
+      if (clearScheduled) return;
+      clearScheduled = true;
+      queueMicrotask(() => {
+        queueMicrotask(() => {
+          clearScheduled = false;
+          selfMutated.clear();
+        });
+      });
+    };
     return {
       sync(scopes) {
         const hidden = /* @__PURE__ */ new Set();
@@ -1209,18 +1222,42 @@
         for (const element of owned) {
           if (hidden.has(element)) continue;
           owned.delete(element);
-          element.removeAttribute("inert");
+          if (element.hasAttribute("inert")) {
+            recordSelfMutation(element);
+            element.removeAttribute("inert");
+          }
         }
         for (const element of hidden) {
           if (!owned.has(element)) {
             if (element.hasAttribute("inert")) continue;
             owned.add(element);
           }
-          if (!element.hasAttribute("inert")) element.setAttribute("inert", "");
+          if (!element.hasAttribute("inert")) {
+            recordSelfMutation(element);
+            element.setAttribute("inert", "");
+          }
         }
       },
+      owns(element) {
+        return owned.has(element);
+      },
+      consumeSelfMutation(element) {
+        const count = selfMutated.get(element);
+        if (!count) return false;
+        if (count <= 1) selfMutated.delete(element);
+        else selfMutated.set(element, count - 1);
+        return true;
+      },
+      clearSelfMutations() {
+        selfMutated.clear();
+      },
       release() {
-        for (const element of owned) element.removeAttribute("inert");
+        for (const element of owned) {
+          if (element.hasAttribute("inert")) {
+            recordSelfMutation(element);
+            element.removeAttribute("inert");
+          }
+        }
         owned.clear();
       }
     };
@@ -2196,15 +2233,36 @@
 
   // src/sidebar-tree.ts
   var SIDEBAR_SELECTOR = "[data-app-action-sidebar-scroll]";
+  var PROJECT_LIST_SELECTOR = "[data-app-action-sidebar-project-list-id]";
+  var SECTION_SELECTOR = "[data-app-action-sidebar-section]";
+  var SECTION_HEADING_ATTRIBUTE = "data-app-action-sidebar-section-heading";
+  var RECENTS_SECTION_HEADINGS = /* @__PURE__ */ new Set(["Tasks", "Recents"]);
+  var HIDDEN_PROJECT_ANCESTOR_SELECTOR = '[hidden], [inert], [aria-hidden="true"], [data-app-action-sidebar-section-collapsed="true"]';
   var AGENT_ICON_ATTRIBUTE = "data-codexhost-sidebar-agent-icon";
   var ACTIVE_ATTRIBUTE2 = "data-app-action-sidebar-thread-active";
+  var SELECTED_ATTRIBUTE2 = "data-app-action-sidebar-thread-selected";
+  var PINNED_ATTRIBUTE = "data-app-action-sidebar-thread-pinned";
   var TITLE_ATTRIBUTE = "data-app-action-sidebar-thread-title";
+  var KEEP_IN_RECENTS_ROW_SELECTOR = `[aria-busy="true"], [${ACTIVE_ATTRIBUTE2}="true"], [${SELECTED_ATTRIBUTE2}="true"], [${PINNED_ATTRIBUTE}="true"]`;
+  var BUSY_DESCENDANT_SELECTOR = '[aria-busy="true"], [role="progressbar"]';
+  var RECENTS_DEDUP_ATTRIBUTES = /* @__PURE__ */ new Set([
+    SELECTED_ATTRIBUTE2,
+    PINNED_ATTRIBUTE,
+    "aria-busy",
+    SECTION_HEADING_ATTRIBUTE,
+    "hidden",
+    "aria-hidden",
+    "role",
+    "inert"
+  ]);
+  var HIDE_PROJECT_TREES_IN_RECENTS_SETTING = "hideProjectTreesInRecents";
   var COMPOSER_THREAD_ATTRIBUTE = "data-above-composer-conversation-id";
   var WATCHED_SELECTOR = `${SIDEBAR_SELECTOR}, [${COMPOSER_THREAD_ATTRIBUTE}]`;
   var HEADER_MENU_SELECTOR = '[data-app-shell-header-toolbar] button[aria-haspopup="menu"]';
   var MENU_WAIT_MS = 5e3;
   var MENU_POLL_MS = 50;
   var MENU_SETTLE_CHECKS = 2;
+  var UNREAD_REPLACEMENT_GRACE_MS = 250;
   var MAX_REMEMBERED_EXPANDED = 500;
   var PLAIN = { kind: "plain" };
   var SIDEBAR_THREAD_TREE_EXPANDED_KEY = "codexhost.sidebar-thread-tree.expanded.v1";
@@ -2291,6 +2349,90 @@
     if (iconUrl) return `url:${iconUrl}`;
     return "fallback";
   }
+  function hideProjectTreesInRecentsOf(values) {
+    return typeof values === "object" && values !== null && values[HIDE_PROJECT_TREES_IN_RECENTS_SETTING] === true;
+  }
+  function isProjectRow(row) {
+    return row.closest(PROJECT_LIST_SELECTOR) !== null;
+  }
+  function isRecentsRow(row) {
+    if (isProjectRow(row)) return false;
+    const heading = row.closest(SECTION_SELECTOR)?.getAttribute(SECTION_HEADING_ATTRIBUTE);
+    return heading !== null && heading !== void 0 && RECENTS_SECTION_HEADINGS.has(heading);
+  }
+  function isHiddenInProject(row, sidebar, inert) {
+    const item = row.closest('[role="listitem"]');
+    if (item && (item.hasAttribute("hidden") || item.getAttribute("aria-hidden") === "true" || item.hasAttribute("inert") && !inert.owns(item)))
+      return true;
+    for (let ancestor = (item ?? row).parentElement; ancestor !== null && ancestor !== sidebar; ancestor = ancestor.parentElement) {
+      if (ancestor.matches(HIDDEN_PROJECT_ANCESTOR_SELECTOR)) return true;
+    }
+    return false;
+  }
+  function isProtectedRecentsRow(row) {
+    const scope = row.closest('[role="listitem"]') ?? row;
+    return row.matches(KEEP_IN_RECENTS_ROW_SELECTOR) || scope.matches(KEEP_IN_RECENTS_ROW_SELECTOR) || scope.querySelector(BUSY_DESCENDANT_SELECTOR) !== null;
+  }
+  function keepVisibleProjectTreesOutOfRecents(rows, plans, threads, unread, unreadExpiredForHiding, current, focus, inert) {
+    const projectGroupsBySidebar = /* @__PURE__ */ new Map();
+    for (const row of rows) {
+      const plan = plans.get(row.key);
+      if (!row.renderable || plan?.kind !== "root" && plan?.kind !== "virtual") continue;
+      if (!isProjectRow(row.element)) continue;
+      const sidebar = row.element.closest(SIDEBAR_SELECTOR);
+      if (!sidebar || isHiddenInProject(row.element, sidebar, inert)) continue;
+      let groups = projectGroupsBySidebar.get(sidebar);
+      if (!groups) projectGroupsBySidebar.set(sidebar, groups = /* @__PURE__ */ new Map());
+      const groupId = plan.tree.threadId;
+      let units = groups.get(groupId);
+      if (!units) groups.set(groupId, units = /* @__PURE__ */ new Set());
+      units.add(groupId);
+      for (const unit of plan.handoff ?? []) units.add(unit.threadId);
+    }
+    if (projectGroupsBySidebar.size === 0) return false;
+    const recentsGroups = /* @__PURE__ */ new Map();
+    for (const row of rows) {
+      if (!isRecentsRow(row.element)) continue;
+      const sidebar = row.element.closest(SIDEBAR_SELECTOR);
+      if (!sidebar) continue;
+      const plan = plans.get(row.key);
+      if (!plan || plan.kind === "plain") continue;
+      const groupId = plan.kind === "hidden" ? plan.rootId : plan.tree.threadId;
+      const units = projectGroupsBySidebar.get(sidebar)?.get(groupId);
+      if (!units) continue;
+      const bucketKey = `${row.list}\0${groupId}`;
+      let bucket = recentsGroups.get(bucketKey);
+      if (!bucket) recentsGroups.set(bucketKey, bucket = { groupId, units, rows: [] });
+      bucket.rows.push(row);
+    }
+    if (recentsGroups.size === 0) return false;
+    let keptForFocus = false;
+    for (const { groupId, units, rows: groupRows } of recentsGroups.values()) {
+      if (groupRows.some((row) => units.has(row.threadId))) continue;
+      if (focus !== null && groupRows.some((row) => {
+        const virtual = row.element.closest('[role="listitem"]')?.querySelector(`[${SIDEBAR_TREE_VIRTUAL_ATTRIBUTE}]`);
+        return virtual !== null && virtual !== void 0 && virtual.contains(focus);
+      })) {
+        keptForFocus = true;
+        continue;
+      }
+      for (const row of groupRows) {
+        const keepWithoutFocus = !row.renderable || unreadExpiredForHiding || row.threadId === current || threads.get(row.threadId)?.status !== "idle" || unread.get(row.threadId) !== false || isProtectedRecentsRow(row.element);
+        if (keepWithoutFocus) {
+          plans.set(row.key, PLAIN);
+          continue;
+        }
+        const scope = row.element.closest('[role="listitem"]') ?? row.element;
+        if (focus !== null && scope.contains(focus)) {
+          plans.set(row.key, PLAIN);
+          keptForFocus = true;
+          continue;
+        }
+        plans.set(row.key, { kind: "hidden", rootId: groupId });
+      }
+    }
+    return keptForFocus;
+  }
   function sameUnread(left, right) {
     if (left.size !== right.size) return false;
     for (const [threadId, unread] of left) if (right.get(threadId) !== unread) return false;
@@ -2341,7 +2483,11 @@
     let unreadKey = "";
     let currentWatch = null;
     let reportingWatch = null;
+    let unreadExpiredForHiding = false;
+    let unreadGraceTimer;
     let pathColor = "neutral";
+    let hideProjectTreesInRecents = false;
+    let keptForFocus = false;
     let stopSettings = null;
     let stopThreadLinks = null;
     const saveExpanded = () => {
@@ -2537,6 +2683,12 @@
       unread = next;
       scheduleApply();
     };
+    const clearUnreadGraceTimer = () => {
+      if (unreadGraceTimer !== void 0) {
+        view.clearTimeout(unreadGraceTimer);
+        unreadGraceTimer = void 0;
+      }
+    };
     const watchUnread = (threadIds) => {
       const threads = api.threads;
       if (!threads.watchUnread || disposed || api.signal.aborted) return;
@@ -2547,8 +2699,10 @@
       if (currentWatch !== reportingWatch) stopWatch(currentWatch);
       currentWatch = null;
       if (ids.length === 0) {
+        clearUnreadGraceTimer();
         stopWatch(reportingWatch);
         reportingWatch = null;
+        unreadExpiredForHiding = false;
         setUnread(/* @__PURE__ */ new Map());
         return;
       }
@@ -2566,12 +2720,34 @@
           reportingWatch = entry;
           if (previous !== null && previous !== entry) stopWatch(previous);
         }
+        if (entry === currentWatch) {
+          clearUnreadGraceTimer();
+          if (unreadExpiredForHiding) {
+            unreadExpiredForHiding = false;
+            if (hideProjectTreesInRecents) scheduleApply();
+          }
+        }
         setUnread(known);
       };
       try {
         entry.stop = threads.watchUnread(ids, receive);
+        if (currentWatch === entry && reportingWatch !== entry && unreadGraceTimer === void 0 && !unreadExpiredForHiding) {
+          unreadGraceTimer = view.setTimeout(() => {
+            unreadGraceTimer = void 0;
+            if (disposed || api.signal.aborted || currentWatch === reportingWatch) return;
+            if (!unreadExpiredForHiding) {
+              unreadExpiredForHiding = true;
+              if (hideProjectTreesInRecents && snapshot) scheduleApply();
+            }
+          }, UNREAD_REPLACEMENT_GRACE_MS);
+        }
       } catch (error) {
+        clearUnreadGraceTimer();
         if (currentWatch === entry) currentWatch = null;
+        if (reportingWatch !== null && !unreadExpiredForHiding) {
+          unreadExpiredForHiding = true;
+          if (hideProjectTreesInRecents && snapshot) scheduleApply();
+        }
         if (!api.signal.aborted) console.warn("codexhost could not watch unread Threads", error);
       }
     };
@@ -2666,6 +2842,16 @@
         handoffs: handoffs.links,
         handoffExpanded: isFoldExpanded
       });
+      keptForFocus = hideProjectTreesInRecents ? keepVisibleProjectTreesOutOfRecents(
+        planned,
+        plans,
+        threads,
+        unread,
+        unreadExpiredForHiding,
+        current,
+        root.activeElement,
+        inert
+      ) : false;
       const broken = /* @__PURE__ */ new Set();
       for (const row of planned) {
         const plan = plans.get(row.key);
@@ -2754,7 +2940,7 @@
         setSidebarThreadTreeRowHidden(api, element, false);
       }
       for (const previous of lastTouchedRows) {
-        if (touched.has(previous) || !previous.isConnected) continue;
+        if (touched.has(previous)) continue;
         clearSidebarThreadTreeRow(api, previous);
         setSidebarThreadTreeRowHidden(api, previous, false);
       }
@@ -2774,18 +2960,33 @@
         queueMicrotask(apply);
       }
     };
-    const SIDEBAR_ATTRIBUTE_FILTER = [
+    const BASE_SIDEBAR_ATTRIBUTE_FILTER = [
       ACTIVE_ATTRIBUTE2,
       TITLE_ATTRIBUTE,
       AGENT_ICON_ATTRIBUTE,
       "data-app-action-sidebar-project-collapsed",
       "data-app-action-sidebar-section-collapsed"
     ];
-    const FALLBACK_ATTRIBUTE_FILTER = [...SIDEBAR_ATTRIBUTE_FILTER, COMPOSER_THREAD_ATTRIBUTE];
+    const SIDEBAR_ATTRIBUTE_FILTER = [
+      ...BASE_SIDEBAR_ATTRIBUTE_FILTER,
+      SELECTED_ATTRIBUTE2,
+      PINNED_ATTRIBUTE,
+      "aria-busy",
+      SECTION_HEADING_ATTRIBUTE,
+      "hidden",
+      "aria-hidden",
+      "role",
+      "inert"
+    ];
+    const FALLBACK_ATTRIBUTE_FILTER = [...BASE_SIDEBAR_ATTRIBUTE_FILTER, COMPOSER_THREAD_ATTRIBUTE];
     const isSidebarMutationRelevant = (mutation, attached) => {
       const target = mutation.target instanceof view.Element ? mutation.target : mutation.target.parentElement;
       if (!target) return false;
       if (target.closest(SIDEBAR_TREE_OWNED_SELECTOR)) return false;
+      if (mutation.type === "attributes" && mutation.attributeName !== null && RECENTS_DEDUP_ATTRIBUTES.has(mutation.attributeName)) {
+        if (!hideProjectTreesInRecents) return false;
+        if (mutation.attributeName === "inert" && inert.consumeSelfMutation(target)) return false;
+      }
       if (!attached) {
         if (mutation.attributeName === COMPOSER_THREAD_ATTRIBUTE) return true;
         const touchesSidebar = target.closest(SIDEBAR_SELECTOR) !== null || target.closest('[role="listitem"]') !== null || [...mutation.addedNodes, ...mutation.removedNodes].some(
@@ -2800,17 +3001,22 @@
       return true;
     };
     const ObserverCtor = view.MutationObserver ?? globalThis.MutationObserver;
-    let observedSidebar = null;
-    let observedSidebarParent = null;
+    let observedSidebars = [];
     let trackedComposers = [];
     let composerAncestors = /* @__PURE__ */ new Set();
     const collectAncestors = (element, into) => {
       for (let parent = element.parentElement; parent; parent = parent.parentElement)
         into.add(parent);
     };
+    const sidebarsMatch = () => {
+      const currentSidebars = [...root.querySelectorAll(SIDEBAR_SELECTOR)];
+      return currentSidebars.length === observedSidebars.length && currentSidebars.every(
+        (element, index) => element === observedSidebars[index]?.element && element.parentElement === observedSidebars[index]?.parent
+      );
+    };
     const sidebarObserver = ObserverCtor ? new ObserverCtor((mutations) => {
       if (disposed || api.signal.aborted) return;
-      if (observedSidebar === null) {
+      if (observedSidebars.length === 0) {
         if (root.querySelector(SIDEBAR_SELECTOR)) {
           bindObservers();
           scheduleApply();
@@ -2825,12 +3031,22 @@
     }) : null;
     const composerAttrObserver = ObserverCtor ? new ObserverCtor(() => {
       if (disposed || api.signal.aborted) return;
-      if (observedSidebar) bindLifecycle();
+      if (observedSidebars.length > 0) bindLifecycle();
       scheduleApply();
     }) : null;
     const lifecycleObserver = ObserverCtor ? new ObserverCtor((mutations) => {
       if (disposed || api.signal.aborted) return;
-      if (!observedSidebar || !observedSidebar.isConnected || !observedSidebar.matches(SIDEBAR_SELECTOR) || observedSidebar.parentElement !== observedSidebarParent) {
+      const sidebarDisconnected = observedSidebars.length === 0 || observedSidebars.some(
+        ({ element, parent }) => !element.isConnected || !element.matches(SIDEBAR_SELECTOR) || element.parentElement !== parent
+      );
+      const sidebarAdded = mutations.some((mutation) => {
+        if (mutation.type !== "childList") return false;
+        for (const node of mutation.addedNodes) {
+          if (node instanceof view.Element && node.matches(SIDEBAR_SELECTOR)) return true;
+        }
+        return false;
+      });
+      if (sidebarDisconnected || sidebarAdded && !sidebarsMatch()) {
         bindObservers();
         scheduleApply();
         return;
@@ -2855,40 +3071,44 @@
       lifecycleObserver?.disconnect();
       trackedComposers = [];
       composerAncestors = /* @__PURE__ */ new Set();
-      if (!lifecycleObserver || !observedSidebar) return;
+      if (!lifecycleObserver || observedSidebars.length === 0) return;
       const watched = /* @__PURE__ */ new Set();
-      collectAncestors(observedSidebar, watched);
+      for (const { element } of observedSidebars) {
+        collectAncestors(element, watched);
+        lifecycleObserver.observe(element, {
+          attributes: true,
+          attributeFilter: ["data-app-action-sidebar-scroll"],
+          subtree: false
+        });
+      }
       trackedComposers = [...root.querySelectorAll(`[${COMPOSER_THREAD_ATTRIBUTE}]`)];
       for (const portal of trackedComposers) {
         collectAncestors(portal, composerAncestors);
         for (const ancestor of composerAncestors) watched.add(ancestor);
       }
-      lifecycleObserver.observe(observedSidebar, {
-        attributes: true,
-        attributeFilter: ["data-app-action-sidebar-scroll"],
-        subtree: false
-      });
       for (const ancestor of watched) {
         lifecycleObserver.observe(ancestor, { childList: true, subtree: false });
       }
     };
     const bindObservers = () => {
       sidebarObserver?.disconnect();
+      inert.clearSelfMutations();
       composerAttrObserver?.disconnect();
       lifecycleObserver?.disconnect();
       trackedComposers = [];
       composerAncestors = /* @__PURE__ */ new Set();
       if (!sidebarObserver) return;
-      const sidebar = root.querySelector(SIDEBAR_SELECTOR);
-      if (sidebar) {
-        observedSidebar = sidebar;
-        observedSidebarParent = sidebar.parentElement;
-        sidebarObserver.observe(sidebar, {
-          attributes: true,
-          attributeFilter: SIDEBAR_ATTRIBUTE_FILTER,
-          childList: true,
-          subtree: true
-        });
+      const sidebars = [...root.querySelectorAll(SIDEBAR_SELECTOR)];
+      if (sidebars.length > 0) {
+        observedSidebars = sidebars.map((element) => ({ element, parent: element.parentElement }));
+        for (const sidebar of sidebars) {
+          sidebarObserver.observe(sidebar, {
+            attributes: true,
+            attributeFilter: SIDEBAR_ATTRIBUTE_FILTER,
+            childList: true,
+            subtree: true
+          });
+        }
         composerAttrObserver?.observe(root.documentElement, {
           attributes: true,
           attributeFilter: [COMPOSER_THREAD_ATTRIBUTE],
@@ -2896,8 +3116,7 @@
         });
         bindLifecycle();
       } else {
-        observedSidebar = null;
-        observedSidebarParent = null;
+        observedSidebars = [];
         sidebarObserver.observe(root.documentElement, {
           attributes: true,
           attributeFilter: FALLBACK_ATTRIBUTE_FILTER,
@@ -2909,14 +3128,11 @@
     };
     const syncObserverScope = () => {
       if (disposed || api.signal.aborted || !sidebarObserver) return;
-      if (observedSidebar === null) {
-        if (root.querySelector(SIDEBAR_SELECTOR)) bindObservers();
-        return;
-      }
-      if (!observedSidebar.isConnected || !observedSidebar.matches(SIDEBAR_SELECTOR) || observedSidebar.parentElement !== observedSidebarParent) {
+      if (!sidebarsMatch()) {
         bindObservers();
         return;
       }
+      if (observedSidebars.length === 0) return;
       const portals = [...root.querySelectorAll(`[${COMPOSER_THREAD_ATTRIBUTE}]`)];
       if (portals.length !== trackedComposers.length || portals.some((portal, index) => portal !== trackedComposers[index])) {
         bindLifecycle();
@@ -2924,24 +3140,34 @@
     };
     const disconnectObservers = () => {
       sidebarObserver?.disconnect();
+      inert.clearSelfMutations();
       composerAttrObserver?.disconnect();
       lifecycleObserver?.disconnect();
-      observedSidebar = null;
-      observedSidebarParent = null;
+      observedSidebars = [];
       trackedComposers = [];
       composerAncestors = /* @__PURE__ */ new Set();
     };
     bindObservers();
     const stopUnreadWatches = () => {
+      clearUnreadGraceTimer();
       stopWatch(currentWatch);
       if (reportingWatch !== currentWatch) stopWatch(reportingWatch);
       currentWatch = null;
       reportingWatch = null;
+      unreadExpiredForHiding = false;
     };
-    const showPathColor = (color) => {
-      if (disposed || api.signal.aborted || color === pathColor) return;
-      pathColor = color;
-      setSidebarThreadTreePathColor(api, root, color);
+    const applySettings = (values) => {
+      if (disposed || api.signal.aborted) return;
+      const nextColor = pathColorOf(values);
+      if (nextColor !== pathColor) {
+        pathColor = nextColor;
+        setSidebarThreadTreePathColor(api, root, nextColor);
+      }
+      const nextHideRecents = hideProjectTreesInRecentsOf(values);
+      if (nextHideRecents !== hideProjectTreesInRecents) {
+        hideProjectTreesInRecents = nextHideRecents;
+        if (snapshot) scheduleApply();
+      }
     };
     const watchSettings = () => {
       const storage2 = api.storage;
@@ -2950,7 +3176,7 @@
       try {
         stopSettings = storage2.onChange((values) => {
           saved = true;
-          showPathColor(pathColorOf(values));
+          applySettings(values);
         });
       } catch (error) {
         if (!api.signal.aborted) console.warn("codexhost could not watch the extension's settings", error);
@@ -2963,13 +3189,18 @@
       }
       reading.then(
         (values) => {
-          if (!saved) showPathColor(pathColorOf(values));
+          if (!saved) applySettings(values);
         },
         (error) => {
           if (!api.signal.aborted) console.warn("codexhost could not read the extension's settings", error);
         }
       );
     };
+    const onFocusOut = () => {
+      if (disposed || api.signal.aborted || !hideProjectTreesInRecents || !keptForFocus) return;
+      scheduleApply();
+    };
+    root.addEventListener("focusout", onFocusOut, { signal: api.signal });
     const stopSettingsWatch = () => {
       try {
         stopSettings?.();
@@ -2988,16 +3219,22 @@
       if (disposed) return;
       disposed = true;
       cancelScheduledApply();
+      root.removeEventListener("focusout", onFocusOut);
       stopUnreadWatches();
       stopSettingsWatch();
       stopThreadLinksWatch();
       disconnectObservers();
       inert.release();
+      for (const row of lastTouchedRows) {
+        clearSidebarThreadTreeRow(api, row);
+        setSidebarThreadTreeRowHidden(api, row, false);
+      }
       clearSidebarThreadTree(api, root);
       lastTouchedRows.clear();
     };
     api.track(() => {
       cancelScheduledApply();
+      root.removeEventListener("focusout", onFocusOut);
       stopUnreadWatches();
       stopSettingsWatch();
       stopThreadLinksWatch();
