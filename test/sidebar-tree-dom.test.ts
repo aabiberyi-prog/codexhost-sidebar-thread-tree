@@ -6908,25 +6908,31 @@ describe("keeping visible project trees out of Recents", () => {
     const hiddenIn = (item: HTMLElement): boolean => item.hasAttribute(HIDDEN_MARK);
 
     /** A visible project list showing the parent `p`, and Recents listing the given children of it. */
-    function mountRecentsChildren(ids: readonly string[] = ["c"]) {
+    function mountRecentsChildren(ids: readonly string[] = ["c"], setting = true) {
       const sidebar = makeSidebarWithProjectAndRecents("Tasks");
       const parent = makeListRow(sidebar.project, "p", "Parent");
       const rows = new Map<string, ReturnType<typeof makeListRow>>();
       for (const id of ids) rows.set(id, makeListRow(sidebar.recents, id, `Child ${id}`));
-      const picked = settingsStore({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: true });
+      const picked = settingsStore({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: setting });
       const harness = createHarness({}, { watchUnread: true, storage: picked.storage });
       harness.setRows([parent.row, ...[...rows.values()].map(({ row }) => row)]);
       let revision = 0;
-      /** What the host reports about the tree; a child that is not named is idle. */
-      const setStatuses = (statuses: Record<string, ThreadTreeNode["status"]> = {}) =>
+      /**
+       * What the host reports about the tree: the children it knows (all of them unless `inTree`
+       * lists fewer, the rest being Threads that do not exist yet), each idle unless named.
+       */
+      const setStatuses = (
+        statuses: Record<string, ThreadTreeNode["status"]> = {},
+        inTree: readonly string[] = ids,
+      ) =>
         harness.setTree({
           revision: (revision += 1),
           truncated: false,
-          parents: Object.fromEntries(ids.map((id) => [id, "p"])),
+          parents: Object.fromEntries(inTree.map((id) => [id, "p"])),
           nodes: {
             p: makeNode(CODEX, "idle", "Parent"),
             ...Object.fromEntries(
-              ids.map((id) => [id, makeNode(PI, statuses[id] ?? "idle", `Child ${id}`)]),
+              inTree.map((id) => [id, makeNode(PI, statuses[id] ?? "idle", `Child ${id}`)]),
             ),
           },
         });
@@ -7239,6 +7245,139 @@ describe("keeping visible project trees out of Recents", () => {
           clear.mockRestore();
           set.mockRestore();
         }
+      });
+    });
+
+    describe("a Recents child that just appeared in the tree", () => {
+      it("keeps its row until it starts running, though Desktop reports it read", async () => {
+        const { itemOf, harness, setStatuses } = mountRecentsChildren(["c1", "c2"]);
+        // The tree knows c1 only, and Desktop reports it read: its row is hidden.
+        setStatuses({}, ["c1"]);
+        harness.pushUnread({ p: false, c1: false });
+        await afterFrames();
+        expect(hiddenIn(itemOf("c1"))).toBe(true);
+
+        // A new Thread, c2, joins the tree idle, and Desktop reports it read: it has had no turn
+        // yet. Its row must not be hidden for the moment before its first turn starts.
+        setStatuses({}, ["c1", "c2"]);
+        harness.pushUnread({ p: false, c1: false, c2: false });
+        await afterFrames();
+        expect(hiddenIn(itemOf("c2"))).toBe(false);
+        // c1 did not just appear: it still follows its read mark.
+        expect(hiddenIn(itemOf("c1"))).toBe(true);
+
+        // The first turn starts: running keeps the row.
+        setStatuses({ c2: "running" }, ["c1", "c2"]);
+        await afterFrames();
+        expect(hiddenIn(itemOf("c2"))).toBe(false);
+        expect(hiddenIn(itemOf("c1"))).toBe(true);
+      });
+
+      it("lets a Thread that just appeared and stays idle and read wait out RECENTS_UNREAD_SETTLE_MS", async () => {
+        vi.useFakeTimers();
+        try {
+          const { itemOf, harness, setStatuses } = mountRecentsChildren(["c1", "c2"]);
+          await Promise.resolve();
+          setStatuses({}, ["c1"]);
+          harness.pushUnread({ p: false, c1: false });
+          vi.advanceTimersByTime(50);
+          expect(hiddenIn(itemOf("c1"))).toBe(true);
+
+          setStatuses({}, ["c1", "c2"]);
+          const appearedAt = Date.now();
+          harness.pushUnread({ p: false, c1: false, c2: false });
+          vi.advanceTimersByTime(50);
+          expect(hiddenIn(itemOf("c2"))).toBe(false);
+
+          // c2 stays idle and read, and reports that carry its mark along do not change it either.
+          harness.pushUnread({ p: true, c1: false, c2: false });
+          vi.advanceTimersByTime(RECENTS_UNREAD_SETTLE_MS - (Date.now() - appearedAt) - 100);
+          expect(hiddenIn(itemOf("c2"))).toBe(false);
+          // The limit ends the wait, and the mark as it stands (read) hides the row.
+          vi.advanceTimersByTime(100 + 50);
+          expect(hiddenIn(itemOf("c2"))).toBe(true);
+          expect(hiddenIn(itemOf("c1"))).toBe(true);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("keeps the row of a new Thread through the grace window of the unread watch it starts, until it runs", async () => {
+        vi.useFakeTimers();
+        try {
+          const { itemOf, harness, setStatuses } = mountRecentsChildren(["c1", "c2"]);
+          await Promise.resolve();
+          setStatuses({}, ["c1"]);
+          harness.pushUnread({ p: false, c1: false });
+          vi.advanceTimersByTime(50);
+          expect(hiddenIn(itemOf("c1"))).toBe(true);
+          const watches = harness.unreadSubscriptions.length;
+
+          // c2 joins the tree idle, so a replacement unread watch starts and says nothing for a while.
+          setStatuses({}, ["c1", "c2"]);
+          expect(harness.unreadSubscriptions).toHaveLength(watches + 1);
+          expect(hiddenIn(itemOf("c2"))).toBe(false);
+          // The grace window ends: no old mark can be trusted, so nothing is hidden meanwhile.
+          vi.advanceTimersByTime(300);
+          expect(hiddenIn(itemOf("c2"))).toBe(false);
+
+          // The new watch reports c2 read. That is no change for a new Thread, so its row stays.
+          harness.pushUnread({ p: false, c1: false, c2: false });
+          vi.advanceTimersByTime(50);
+          expect(hiddenIn(itemOf("c2"))).toBe(false);
+          expect(hiddenIn(itemOf("c1"))).toBe(true);
+          // About 0.4 s after it appeared, c2's first turn starts.
+          vi.advanceTimersByTime(50);
+          setStatuses({ c2: "running" }, ["c1", "c2"]);
+          vi.advanceTimersByTime(50);
+          expect(hiddenIn(itemOf("c2"))).toBe(false);
+          // Nothing prompts a hide later.
+          vi.advanceTimersByTime(RECENTS_UNREAD_SETTLE_MS * 2);
+          expect(hiddenIn(itemOf("c2"))).toBe(false);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("ends the wait when the new Thread's own mark changes: unread keeps the row", async () => {
+        const { itemOf, harness, setStatuses } = mountRecentsChildren(["c1", "c2"]);
+        setStatuses({}, ["c1"]);
+        harness.pushUnread({ p: false, c1: false });
+        await afterFrames();
+        setStatuses({}, ["c1", "c2"]);
+        harness.pushUnread({ p: false, c1: false, c2: false });
+        await afterFrames();
+        expect(hiddenIn(itemOf("c2"))).toBe(false);
+
+        // A turn ended before the first one was seen: Desktop marks c2 unread, and the row stays as an unread row.
+        harness.pushUnread({ p: false, c1: false, c2: true });
+        await afterFrames();
+        expect(hiddenIn(itemOf("c2"))).toBe(false);
+        // Read again: the wait is over, so the rules hide the row at once.
+        harness.pushUnread({ p: false, c1: false, c2: false });
+        await afterFrames();
+        expect(hiddenIn(itemOf("c2"))).toBe(true);
+      });
+
+      it("does not wait for a Thread that is in the first tree the extension sees", async () => {
+        const { itemOf, setStatuses, pushUnread } = mountRecentsChildren(["c"]);
+        setStatuses();
+        pushUnread();
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(true);
+      });
+
+      it("does not wait for the Threads already in the tree when the setting is turned on", async () => {
+        const { itemOf, picked, setStatuses, pushUnread } = mountRecentsChildren(["c"], false);
+        setStatuses();
+        pushUnread();
+        await afterFrames();
+        // Setting off: Recents keeps its own tree for c.
+        expect(hiddenIn(itemOf("c"))).toBe(false);
+
+        picked.save({ [HIDE_PROJECT_TREES_IN_RECENTS_SETTING]: true });
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(true);
       });
     });
 

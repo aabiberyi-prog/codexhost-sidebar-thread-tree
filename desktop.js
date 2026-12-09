@@ -2714,16 +2714,16 @@
       awaitingUnread.delete(threadId);
       return true;
     };
-    const awaitUnread = (threadId) => {
+    const awaitUnread = (threadId, mark) => {
       awaitingUnread.set(threadId, {
-        mark: unread.get(threadId),
+        mark,
         timer: view.setTimeout(() => {
           awaitingUnread.delete(threadId);
           scheduleApply();
         }, RECENTS_UNREAD_SETTLE_MS)
       });
     };
-    const noteFinishedThreads = (threads) => {
+    const noteJustChangedThreads = (threads) => {
       const before = lastStatuses;
       const statuses = /* @__PURE__ */ new Map();
       for (const [threadId, { status }] of threads) {
@@ -2732,7 +2732,11 @@
           stopAwaitingUnread(threadId);
         } else if (before !== null && !awaitingUnread.has(threadId)) {
           const was = before.get(threadId);
-          if (was === "running" || was === "pending") awaitUnread(threadId);
+          if (was === "running" || was === "pending") {
+            awaitUnread(threadId, unread.get(threadId));
+          } else if (was === void 0) {
+            awaitUnread(threadId, unread.get(threadId) ?? false);
+          }
         }
       }
       for (const threadId of [...awaitingUnread.keys()]) {
@@ -2927,7 +2931,7 @@
         });
       }
       laidOut = threads;
-      if (hideProjectTreesInRecents) noteFinishedThreads(threads);
+      if (hideProjectTreesInRecents) noteJustChangedThreads(threads);
       const way = new Set(
         current === null ? [] : sidebarThreadTreeWay({ parents, threads }, current)
       );
