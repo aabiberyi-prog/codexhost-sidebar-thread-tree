@@ -2243,7 +2243,8 @@
   var SELECTED_ATTRIBUTE2 = "data-app-action-sidebar-thread-selected";
   var PINNED_ATTRIBUTE = "data-app-action-sidebar-thread-pinned";
   var TITLE_ATTRIBUTE = "data-app-action-sidebar-thread-title";
-  var KEEP_IN_RECENTS_ROW_SELECTOR = `[aria-busy="true"], [${ACTIVE_ATTRIBUTE2}="true"], [${SELECTED_ATTRIBUTE2}="true"], [${PINNED_ATTRIBUTE}="true"]`;
+  var OPEN_ROW_SELECTOR = `[${ACTIVE_ATTRIBUTE2}="true"]`;
+  var KEEP_IN_RECENTS_ROW_SELECTOR = `[aria-busy="true"], [${SELECTED_ATTRIBUTE2}="true"], [${PINNED_ATTRIBUTE}="true"]`;
   var BUSY_DESCENDANT_SELECTOR = '[aria-busy="true"], [role="progressbar"]';
   var RECENTS_DEDUP_ATTRIBUTES = /* @__PURE__ */ new Set([
     SELECTED_ATTRIBUTE2,
@@ -2375,6 +2376,14 @@
     const scope = row.closest('[role="listitem"]') ?? row;
     return row.matches(KEEP_IN_RECENTS_ROW_SELECTOR) || scope.matches(KEEP_IN_RECENTS_ROW_SELECTOR) || scope.querySelector(BUSY_DESCENDANT_SELECTOR) !== null;
   }
+  function isActiveRecentsRow(row) {
+    const scope = row.closest('[role="listitem"]') ?? row;
+    return row.matches(OPEN_ROW_SELECTOR) || scope.matches(OPEN_ROW_SELECTOR);
+  }
+  var NO_RECENTS_PASS = { keptForFocus: false, hidden: /* @__PURE__ */ new Set() };
+  function recentsRowKey(row) {
+    return `${row.list}\0${row.threadId}`;
+  }
   function keepVisibleProjectTreesOutOfRecents(rows, plans, threads, unread, unreadExpiredForHiding, current, focus, inert, memory) {
     const projectGroupsBySidebar = /* @__PURE__ */ new Map();
     for (const row of rows) {
@@ -2391,7 +2400,7 @@
       units.add(groupId);
       for (const unit of plan.handoff ?? []) units.add(unit.threadId);
     }
-    if (projectGroupsBySidebar.size === 0) return false;
+    if (projectGroupsBySidebar.size === 0) return NO_RECENTS_PASS;
     const recentsGroups = /* @__PURE__ */ new Map();
     for (const row of rows) {
       if (!isRecentsRow(row.element)) continue;
@@ -2407,8 +2416,9 @@
       if (!bucket) recentsGroups.set(bucketKey, bucket = { groupId, units, rows: [] });
       bucket.rows.push(row);
     }
-    if (recentsGroups.size === 0) return false;
+    if (recentsGroups.size === 0) return NO_RECENTS_PASS;
     let keptForFocus = false;
+    const hidden = /* @__PURE__ */ new Set();
     for (const { groupId, units, rows: groupRows } of recentsGroups.values()) {
       if (groupRows.some((row) => units.has(row.threadId))) continue;
       if (focus !== null && groupRows.some((row) => {
@@ -2419,8 +2429,13 @@
         continue;
       }
       for (const row of groupRows) {
-        const keepWithoutFocus = !row.renderable || unreadExpiredForHiding || memory.awaitingUnread.has(row.threadId) || row.threadId === current || threads.get(row.threadId)?.status !== "idle" || unread.get(row.threadId) !== false || isProtectedRecentsRow(row.element);
+        const keepWithoutFocus = !row.renderable || unreadExpiredForHiding || memory.awaitingUnread.has(row.threadId) || threads.get(row.threadId)?.status !== "idle" || unread.get(row.threadId) !== false || isProtectedRecentsRow(row.element);
         if (keepWithoutFocus) {
+          plans.set(row.key, PLAIN);
+          continue;
+        }
+        const rowKey = recentsRowKey(row);
+        if ((row.threadId === current || isActiveRecentsRow(row.element)) && !memory.hidden.has(rowKey)) {
           plans.set(row.key, PLAIN);
           continue;
         }
@@ -2431,9 +2446,10 @@
           continue;
         }
         plans.set(row.key, { kind: "hidden", rootId: groupId });
+        hidden.add(rowKey);
       }
     }
-    return keptForFocus;
+    return { keptForFocus, hidden };
   }
   function sameUnread(left, right) {
     if (left.size !== right.size) return false;
@@ -2493,6 +2509,7 @@
     let pathColor = "neutral";
     let hideProjectTreesInRecents = false;
     let keptForFocus = false;
+    let hiddenInRecents = /* @__PURE__ */ new Set();
     let lastStatuses = null;
     const awaitingUnread = /* @__PURE__ */ new Map();
     let stopSettings = null;
@@ -2737,6 +2754,7 @@
       for (const { timer } of awaitingUnread.values()) view.clearTimeout(timer);
       awaitingUnread.clear();
       lastStatuses = null;
+      hiddenInRecents = /* @__PURE__ */ new Set();
     };
     const clearUnreadGraceTimer = () => {
       if (unreadGraceTimer !== void 0) {
@@ -2935,7 +2953,7 @@
         handoffs: handoffs.links,
         handoffExpanded: isFoldExpanded
       });
-      keptForFocus = hideProjectTreesInRecents ? keepVisibleProjectTreesOutOfRecents(
+      const recents = hideProjectTreesInRecents ? keepVisibleProjectTreesOutOfRecents(
         planned,
         plans,
         threads,
@@ -2944,8 +2962,10 @@
         current,
         root.activeElement,
         inert,
-        { awaitingUnread }
-      ) : false;
+        { awaitingUnread, hidden: hiddenInRecents }
+      ) : NO_RECENTS_PASS;
+      keptForFocus = recents.keptForFocus;
+      hiddenInRecents = recents.hidden;
       const broken = /* @__PURE__ */ new Set();
       for (const row of planned) {
         const plan = plans.get(row.key);

@@ -88,7 +88,9 @@ const ACTIVE_ATTRIBUTE = "data-app-action-sidebar-thread-active";
 const SELECTED_ATTRIBUTE = "data-app-action-sidebar-thread-selected";
 const PINNED_ATTRIBUTE = "data-app-action-sidebar-thread-pinned";
 const TITLE_ATTRIBUTE = "data-app-action-sidebar-thread-title";
-const KEEP_IN_RECENTS_ROW_SELECTOR = `[aria-busy="true"], [${ACTIVE_ATTRIBUTE}="true"], [${SELECTED_ATTRIBUTE}="true"], [${PINNED_ATTRIBUTE}="true"]`;
+/** A row Desktop marks as the open Thread's. Its Recents row keeps its display; see `isActiveRecentsRow`. */
+const OPEN_ROW_SELECTOR = `[${ACTIVE_ATTRIBUTE}="true"]`;
+const KEEP_IN_RECENTS_ROW_SELECTOR = `[aria-busy="true"], [${SELECTED_ATTRIBUTE}="true"], [${PINNED_ATTRIBUTE}="true"]`;
 const BUSY_DESCENDANT_SELECTOR = '[aria-busy="true"], [role="progressbar"]';
 /** Attributes observed only for Recents deduplication; ignored while the setting is off. */
 const RECENTS_DEDUP_ATTRIBUTES = new Set([
@@ -350,10 +352,33 @@ function isProtectedRecentsRow(row: HTMLElement): boolean {
   );
 }
 
+/** Whether Desktop marks the row's Thread as the active one, which is the open Thread. */
+function isActiveRecentsRow(row: HTMLElement): boolean {
+  const scope = row.closest<HTMLElement>('[role="listitem"]') ?? row;
+  return row.matches(OPEN_ROW_SELECTOR) || scope.matches(OPEN_ROW_SELECTOR);
+}
+
 /** What the Recents pass carries over from one pass to the next. */
 interface RecentsMemory {
   /** The Threads that just finished a turn and whose unread mark has not changed since. */
   awaitingUnread: ReadonlyMap<string, unknown>;
+  /** The rows the last pass hid, by `recentsRowKey`. */
+  hidden: ReadonlySet<string>;
+}
+
+/** What the Recents pass left for the next one. */
+interface RecentsPass {
+  /** Whether any Recents group or row was kept visible because it holds focus. */
+  keptForFocus: boolean;
+  /** The rows this pass hid, by `recentsRowKey`. */
+  hidden: ReadonlySet<string>;
+}
+
+const NO_RECENTS_PASS: RecentsPass = { keptForFocus: false, hidden: new Set() };
+
+/** A Recents row across passes: its list and its Thread, which hold if Desktop remounts the row. */
+function recentsRowKey(row: PlannedRow): string {
+  return `${row.list}\u0000${row.threadId}`;
 }
 
 /**
@@ -361,12 +386,14 @@ interface RecentsMemory {
  * renders a tree (or handoff group), keeps Recents from drawing a duplicate virtual parent for
  * its delegated descendants when Recents does not natively list any top-level Thread of that
  * group. Confirmed read, idle descendants are hidden; unread (or unknown-unread), running,
- * waiting, open, active, selected, pinned, busy or focused rows stay as their own plain native
- * rows, and so does a child that just finished a turn, until its unread mark changes. If
+ * waiting, selected, pinned, busy or focused rows stay as their own plain native rows, and so
+ * does a child that just finished a turn, until its unread mark changes. A row whose Thread is
+ * open (the Composer's Thread, or the one Desktop marks active) keeps the display it had in the
+ * last pass, hidden or shown, unless one of those reasons shows it: a hidden row must not come
+ * out when its Thread is opened from the project tree, nor a shown one vanish when it is read
+ * meanwhile, or the rows below would move. Once the Thread is left, the rules apply again. If
  * keyboard focus is currently inside a virtual Recents tree, replacing that group is deferred
  * until focus leaves so focus is never dropped.
- *
- * Returns whether any Recents group or row was kept visible because it holds focus.
  */
 function keepVisibleProjectTreesOutOfRecents(
   rows: readonly PlannedRow[],
@@ -378,7 +405,7 @@ function keepVisibleProjectTreesOutOfRecents(
   focus: Element | null,
   inert: SidebarThreadTreeInert,
   memory: RecentsMemory,
-): boolean {
+): RecentsPass {
   // Visible project groups per confirmed sidebar, mapping group root id -> top-level unit ids.
   const projectGroupsBySidebar = new Map<Element, Map<string, Set<string>>>();
   for (const row of rows) {
@@ -395,7 +422,7 @@ function keepVisibleProjectTreesOutOfRecents(
     units.add(groupId);
     for (const unit of plan.handoff ?? []) units.add(unit.threadId);
   }
-  if (projectGroupsBySidebar.size === 0) return false;
+  if (projectGroupsBySidebar.size === 0) return NO_RECENTS_PASS;
 
   const recentsGroups = new Map<
     string,
@@ -415,9 +442,10 @@ function keepVisibleProjectTreesOutOfRecents(
     if (!bucket) recentsGroups.set(bucketKey, (bucket = { groupId, units, rows: [] }));
     bucket.rows.push(row);
   }
-  if (recentsGroups.size === 0) return false;
+  if (recentsGroups.size === 0) return NO_RECENTS_PASS;
 
   let keptForFocus = false;
+  const hidden = new Set<string>();
   for (const { groupId, units, rows: groupRows } of recentsGroups.values()) {
     // When Recents natively lists the parent (or a top-level handoff peer), Recents already has
     // its own tree for that group (including its unread summary), so leave it as it is.
@@ -441,11 +469,20 @@ function keepVisibleProjectTreesOutOfRecents(
         !row.renderable ||
         unreadExpiredForHiding ||
         memory.awaitingUnread.has(row.threadId) ||
-        row.threadId === current ||
         threads.get(row.threadId)?.status !== "idle" ||
         unread.get(row.threadId) !== false ||
         isProtectedRecentsRow(row.element);
       if (keepWithoutFocus) {
+        plans.set(row.key, PLAIN);
+        continue;
+      }
+      const rowKey = recentsRowKey(row);
+      // The open Thread's row keeps its display: it was hidden, and stays hidden. It was shown
+      // (by an unread mark, say) and stays shown, though the mark may be gone by now.
+      if (
+        (row.threadId === current || isActiveRecentsRow(row.element)) &&
+        !memory.hidden.has(rowKey)
+      ) {
         plans.set(row.key, PLAIN);
         continue;
       }
@@ -456,9 +493,10 @@ function keepVisibleProjectTreesOutOfRecents(
         continue;
       }
       plans.set(row.key, { kind: "hidden", rootId: groupId });
+      hidden.add(rowKey);
     }
   }
-  return keptForFocus;
+  return { keptForFocus, hidden };
 }
 
 function sameUnread(left: ReadonlyMap<string, boolean>, right: ReadonlyMap<string, boolean>) {
@@ -553,6 +591,8 @@ export function activate(
   let hideProjectTreesInRecents = false;
   /** Whether a Recents row was kept visible on the last pass solely because it held focus. */
   let keptForFocus = false;
+  /** The Recents rows the last pass hid, so a row keeps its display while its Thread is open. */
+  let hiddenInRecents: ReadonlySet<string> = new Set();
   /** The Threads' statuses on the last pass, to see which just finished a turn. */
   let lastStatuses: ReadonlyMap<string, SidebarThreadTreeStatus> | null = null;
   /**
@@ -876,11 +916,12 @@ export function activate(
     if (settled && hideProjectTreesInRecents) scheduleApply();
   };
 
-  /** Drops the waits for unread marks, as when the setting is turned off. */
+  /** Drops what Recents deduplication carries between passes, as when the setting is turned off. */
   const forgetRecentsMemory = (): void => {
     for (const { timer } of awaitingUnread.values()) view.clearTimeout(timer);
     awaitingUnread.clear();
     lastStatuses = null;
+    hiddenInRecents = new Set();
   };
 
   const clearUnreadGraceTimer = (): void => {
@@ -1135,7 +1176,7 @@ export function activate(
       handoffs: handoffs.links,
       handoffExpanded: isFoldExpanded,
     });
-    keptForFocus = hideProjectTreesInRecents
+    const recents = hideProjectTreesInRecents
       ? keepVisibleProjectTreesOutOfRecents(
           planned,
           plans,
@@ -1145,9 +1186,11 @@ export function activate(
           current,
           root.activeElement,
           inert,
-          { awaitingUnread },
+          { awaitingUnread, hidden: hiddenInRecents },
         )
-      : false;
+      : NO_RECENTS_PASS;
+    keptForFocus = recents.keptForFocus;
+    hiddenInRecents = recents.hidden;
     // A tree whose place is a row it cannot be attached to shows nothing in that list, so
     // nothing may be hidden for it there.
     const broken = new Set<string>();

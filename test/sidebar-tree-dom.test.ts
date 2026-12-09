@@ -6281,7 +6281,7 @@ describe("keeping visible project trees out of Recents", () => {
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
   });
 
-  it("keeps running, waiting, open, active, selected, pinned, busy and focused Recents rows visible", async () => {
+  it("keeps running, waiting, selected, pinned, busy and focused Recents rows visible", async () => {
     const { project, recents } = makeSidebarWithProjectAndRecents("Tasks");
     const parent = makeListRow(project, "p", "Parent");
     const child = makeListRow(recents, "c", "Child");
@@ -6297,7 +6297,7 @@ describe("keeping visible project trees out of Recents", () => {
       });
     setStatus("idle");
     harness.pushUnread({ p: false, c: false });
-    await settle();
+    await afterFrames();
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
 
     // Running, waiting and unknown statuses keep the row visible.
@@ -6309,56 +6309,61 @@ describe("keeping visible project trees out of Recents", () => {
     setStatus("idle");
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
 
-    // Active, selected, pinned and aria-busy attributes react via the sidebar observer.
+    // Selected, pinned and aria-busy attributes react via the sidebar observer.
     for (const attr of [
-      "data-app-action-sidebar-thread-active",
       "data-app-action-sidebar-thread-selected",
       "data-app-action-sidebar-thread-pinned",
       "aria-busy",
     ]) {
       child.row.element.setAttribute(attr, "true");
-      await settle();
+      await afterFrames();
       expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden"), attr).toBe(false);
       child.row.element.removeAttribute(attr);
-      await settle();
+      await afterFrames();
       expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden"), attr).toBe(true);
     }
 
     // Progressbar descendant (both newly appended and existing element changing role) keeps row visible.
     const bar = document.createElement("span");
     child.row.element.append(bar);
-    await settle();
+    await afterFrames();
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
     bar.setAttribute("role", "progressbar");
-    await settle();
+    await afterFrames();
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
     bar.removeAttribute("role");
-    await settle();
+    await afterFrames();
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
     bar.remove();
 
-    // Open in the Composer keeps the row visible even without the active attribute.
+    // The open Thread's row keeps the display it has, so a hidden one stays hidden, whether the
+    // Composer names the Thread or Desktop marks its row active (more under "the Recents row of
+    // an open Thread").
     const composer = document.createElement("div");
     composer.setAttribute("data-above-composer-conversation-id", "c");
     document.body.append(composer);
-    await settle();
-    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
+    await afterFrames();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+    child.row.element.setAttribute("data-app-action-sidebar-thread-active", "true");
+    await afterFrames();
+    expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
+    child.row.element.removeAttribute("data-app-action-sidebar-thread-active");
     composer.remove();
-    await settle();
+    await afterFrames();
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
 
     // Focus keeps a visible row from vanishing when it becomes read, and focusout hides it.
     harness.pushUnread({ p: false, c: true });
-    await settle();
+    await afterFrames();
     child.row.element.tabIndex = 0;
     child.row.element.focus();
     harness.pushUnread({ p: false, c: false });
-    await settle();
+    await afterFrames();
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(false);
 
     child.row.element.blur();
     child.row.element.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
-    await settle();
+    await afterFrames();
     expect(child.item.hasAttribute("data-cx-sidebar-thread-tree-hidden")).toBe(true);
   });
 
@@ -6933,8 +6938,17 @@ describe("keeping visible project trees out of Recents", () => {
           ...marks,
         });
       const itemOf = (id: string): HTMLElement => must(rows.get(id), `the row of ${id}`).item;
-      return { ...sidebar, parent, picked, harness, setStatuses, pushUnread, itemOf };
+      const rowOf = (id: string): HTMLElement => must(rows.get(id), `the row of ${id}`).row.element;
+      return { ...sidebar, parent, picked, harness, setStatuses, pushUnread, itemOf, rowOf };
     }
+
+    /** Desktop marks the Composer of the open Thread with its id. */
+    const openThread = (id: string): HTMLElement => {
+      const composer = document.createElement("div");
+      composer.setAttribute("data-above-composer-conversation-id", id);
+      document.body.append(composer);
+      return composer;
+    };
 
     describe("a Recents child that just finished", () => {
       it("keeps its row until Desktop reports its new unread mark, so the row neither vanishes nor comes back", async () => {
@@ -7226,6 +7240,114 @@ describe("keeping visible project trees out of Recents", () => {
           set.mockRestore();
         }
       });
+    });
+
+    describe("the Recents row of an open Thread", () => {
+      it("stays hidden when its Thread is opened from the project tree, and follows its mark again once the Thread is left", async () => {
+        const { itemOf, setStatuses, pushUnread } = mountRecentsChildren(["c", "d"]);
+        setStatuses();
+        pushUnread();
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(true);
+        expect(hiddenIn(itemOf("d"))).toBe(true);
+
+        // Opening c must not bring its Recents row out, or the rows below it would move.
+        const composer = openThread("c");
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(true);
+        expect(hiddenIn(itemOf("d"))).toBe(true);
+
+        // Another Thread opens: c is left, and d's hidden row stays hidden in turn.
+        composer.setAttribute("data-above-composer-conversation-id", "d");
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(true);
+        expect(hiddenIn(itemOf("d"))).toBe(true);
+        composer.remove();
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(true);
+        expect(hiddenIn(itemOf("d"))).toBe(true);
+
+        // c is not held any more: unread shows it, and read hides it again.
+        pushUnread({ c: true });
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(false);
+        pushUnread();
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(true);
+      });
+
+      it("stays hidden for Desktop's active mark as well, even when the Composer names another Thread", async () => {
+        const { itemOf, rowOf, setStatuses, pushUnread } = mountRecentsChildren(["c"]);
+        setStatuses();
+        pushUnread();
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(true);
+
+        openThread("p");
+        await afterFrames();
+        rowOf("c").setAttribute("data-app-action-sidebar-thread-active", "true");
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(true);
+        rowOf("c").removeAttribute("data-app-action-sidebar-thread-active");
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(true);
+      });
+
+      it("keeps a visible row visible while its Thread is open and gets read, and hides it once the Thread is left", async () => {
+        const { itemOf, setStatuses, pushUnread } = mountRecentsChildren(["c"]);
+        setStatuses();
+        pushUnread({ c: true });
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(false);
+
+        // The unread row is opened from Recents, and reading it marks it read.
+        const composer = openThread("c");
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(false);
+        pushUnread();
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(false);
+        // Another pass while it is open changes nothing.
+        setStatuses();
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(false);
+
+        composer.remove();
+        await afterFrames();
+        expect(hiddenIn(itemOf("c"))).toBe(true);
+      });
+
+      const REASONS: ReadonlyArray<
+        readonly [string, (mounted: ReturnType<typeof mountRecentsChildren>) => void]
+      > = [
+        ["unread", ({ pushUnread }) => pushUnread({ c: true })],
+        ["running", ({ setStatuses }) => setStatuses({ c: "running" })],
+        [
+          "selected",
+          ({ rowOf }) => rowOf("c").setAttribute("data-app-action-sidebar-thread-selected", "true"),
+        ],
+        [
+          "pinned",
+          ({ rowOf }) => rowOf("c").setAttribute("data-app-action-sidebar-thread-pinned", "true"),
+        ],
+        ["busy", ({ rowOf }) => rowOf("c").setAttribute("aria-busy", "true")],
+      ];
+      it.each(REASONS)(
+        "still shows the hidden row of an open Thread once it is %s",
+        async (_reason, show) => {
+          const mounted = mountRecentsChildren(["c"]);
+          mounted.setStatuses();
+          mounted.pushUnread();
+          await afterFrames();
+          openThread("c");
+          await afterFrames();
+          expect(hiddenIn(mounted.itemOf("c"))).toBe(true);
+
+          show(mounted);
+          await afterFrames();
+          expect(hiddenIn(mounted.itemOf("c"))).toBe(false);
+        },
+      );
     });
   });
 });
